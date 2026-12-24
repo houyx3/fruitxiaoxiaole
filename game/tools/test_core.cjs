@@ -12,12 +12,14 @@ execFileSync(process.execPath, [
   TSC, '--target', 'ES2020', '--module', 'commonjs', '--outDir', OUT, '--strict', 'true', '--skipLibCheck', 'true',
   path.join(CORE, 'types.ts'), path.join(CORE, 'rng.ts'), path.join(CORE, 'engine.ts'),
   path.join(CORE, 'boardsData.ts'), path.join(CORE, 'levelTableData.ts'), path.join(CORE, 'levels.ts'),
+  path.join(CORE, 'DdaAndStreakManager.ts'),
 ], { stdio: 'inherit' });
 
 const { Match3Engine, findMatchGroups, computePowerCells, makeSpecialMatrix } = require(path.join(OUT, 'engine.js'));
 const { LEVELS, getLevelConfig, buildGuideSteps, targetWinRateForLevel, fruitPoolForLevel, MAX_LEVEL } = require(path.join(OUT, 'levels.js'));
 const { LEVEL_TABLE } = require(path.join(OUT, 'levelTableData.js'));
 const { SeededRng } = require(path.join(OUT, 'rng.js'));
+const { DdaAndStreakManager } = require(path.join(OUT, 'DdaAndStreakManager.js'));
 
 let assertions = 0;
 let failures = 0;
@@ -225,6 +227,56 @@ test('Hazard stress & spot-check first-pass rates near curve targets (sampled ch
     console.log(`      L${id} (${lv.hazard}) sample Bot first-pass = ${(wr * 100).toFixed(1)}% vs target ${(target * 100).toFixed(0)}%`);
     assert(Math.abs(wr - target) <= 0.12, `L${id} Bot first-pass within reasonable band of curve target`);
   }
+});
+
+console.log('=== 6. Commercial upgrade: DDA, win-streak boosters & lucky drops ===');
+test('DdaAndStreakManager: win streak boosters, fail counters/lucky factor, revive gate, persistence, reset', () => {
+  const mem = new Map();
+  const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
+  const dda = new DdaAndStreakManager(storage);
+  assert(dda.getWinStreak() === 0 && dda.getStartBoosters().count === 0, 'fresh DDA no streak');
+  dda.onLevelWin(1);
+  assert(dda.getStartBoosters().count === 0, 'streak 1 no booster');
+  dda.onLevelWin(2);
+  assert(dda.getStartBoosters().count === 1, 'streak 2 gives 1 booster');
+  dda.onLevelWin(3);
+  assert(dda.getStartBoosters().count === 2 && dda.getStartBoosters().label.includes('2'), 'streak 3+ gives 2 boosters');
+  assert(dda.getLuckyDropFactor(7) === 1, 'no fails => lucky factor 1');
+  dda.onLevelFail(7);
+  assert(dda.getWinStreak() === 0 && dda.getConsecutiveFails(7) === 1, 'fail resets streak and counts');
+  dda.onLevelFail(7); assert(dda.getLuckyDropFactor(7) === 1.1, '2 fails -> 1.1');
+  dda.onLevelFail(7); assert(dda.getLuckyDropFactor(7) === 1.25, '3 fails -> 1.25');
+  dda.onLevelFail(7); dda.onLevelFail(7); assert(dda.getLuckyDropFactor(7) === 1.45, '5 fails -> 1.45');
+  const dda2 = new DdaAndStreakManager(storage);
+  assert(dda2.getConsecutiveFails(7) === 5 && dda2.getLuckyDropFactor(7) === 1.45, 'DDA persists to storage and reloads');
+  dda2.onLevelWin(7);
+  assert(dda2.getConsecutiveFails(7) === 0 && dda2.getLuckyDropFactor(7) === 1, 'win clears fail count for level');
+  assert(dda2.shouldOfferRevive(3, 100) && dda2.shouldOfferRevive(8, 100), 'revive offered when <=3 remaining or <=20%');
+  assert(!dda2.shouldOfferRevive(10, 40) && !dda2.shouldOfferRevive(0, 0), 'no revive when too far or no targets');
+  dda2.reset();
+  assert(dda2.getWinStreak() === 0 && Object.keys(dda2.getSnapshot().consecutiveFails).length === 0, 'reset clears DDA');
+});
+
+test('DDA luckyDropFactor only biases refill (placed grid) toward board-majority fruit; initial grid unchanged', () => {
+  const lv = makeHzLevel('none', 2, 1);
+  const eBase = new Match3Engine(lv, 4242);
+  const eLucky = new Match3Engine(lv, 4242);
+  eLucky.luckyDropFactor = 5;
+  assert(JSON.stringify(eBase.grid) === JSON.stringify(eLucky.grid), 'luckyDropFactor does not change initial generated grid');
+  const placed = Array.from({ length: eBase.rows }, () => Array(eBase.cols).fill('watermelon'));
+  const sample = (e) => {
+    let cnt = 0;
+    const N = 2400;
+    for (let i = 0; i < N; i++) if (e.pickRandomFruit(undefined, undefined, placed) === 'watermelon') cnt++;
+    return cnt / N;
+  };
+  const base = sample(eBase);
+  const lucky = sample(eLucky);
+  console.log(`      refill watermelon share base=${(base * 100).toFixed(1)}% vs lucky(factor 5)=${(lucky * 100).toFixed(1)}%`);
+  assert(Math.abs(base - 0.25) < 0.04, 'baseline refill is uniform among 4 pool fruits');
+  assert(lucky > base + 0.15, 'lucky refill noticeably increases majority-color share');
+  // DDA factor defaults to 1 => normal play unaffected
+  assert(new Match3Engine(lv, 1).luckyDropFactor === 1, 'engine default luckyDropFactor is 1');
 });
 
 console.log(`\nRESULT: ${assertions} assertions passed, ${failures} failed.`);

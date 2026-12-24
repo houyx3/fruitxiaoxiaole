@@ -430,6 +430,8 @@ export class Match3Engine {
   powerTriggers = 0;
   bestSingleMoveScore = 0;
   stars = 0;
+  /** DDA: 连续失败后 >1，补位时提高棋盘上出现最多颜色的权重（见 pickRandomFruit）。 */
+  luckyDropFactor = 1;
   private rng: SeededRng;
 
   constructor(level: LevelConfig, seed?: number, customGrid?: Grid) {
@@ -508,10 +510,29 @@ export class Match3Engine {
 
   private pickRandomFruit(c?: number, r?: number, placed?: Grid): FruitType {
     const pool = this.level.fruits;
+    // DDA「幸运掉落」：只作用于补位（调用方传入 placed）；初始棋盘生成（不传 placed）不受影响。
+    let luckyFruit: FruitType | null = null;
+    if (placed && this.luckyDropFactor > 1.001) {
+      const counts: Record<string, number> = {};
+      for (let rr = 0; rr < this.rows; rr++) {
+        const row = placed[rr];
+        if (!row) continue;
+        for (let cc = 0; cc < this.cols; cc++) {
+          const pf = row[cc];
+          if (pf) counts[pf] = (counts[pf] || 0) + 1;
+        }
+      }
+      let maxCount = -1;
+      for (const f of pool) {
+        const n = counts[f] || 0;
+        if (n > maxCount) { maxCount = n; luckyFruit = f; }
+      }
+    }
     const weights: number[] = [];
     for (const f of pool) {
       let w = 1;
       if (this.level.goalSpawnBoost && this.level.goals.some((g) => g.fruit === f)) w *= this.level.goalSpawnBoost;
+      if (luckyFruit === f) w *= this.luckyDropFactor;
       if (placed && r !== undefined && c !== undefined) {
         const makesH = c >= 2 && placed[r][c - 1] === f && placed[r][c - 2] === f;
         const makesV = r + 2 < this.rows && placed[r + 1][c] === f && placed[r + 2][c] === f;

@@ -8,7 +8,18 @@
 - 设计分辨率：`720 × 1280` 竖屏，`SHOW_ALL` 适配（`GameApp.onLoad` 强制设置，手机与桌面浏览器均可玩）
 - 美术与音效：全部原创——水果角色沿用设计稿原创 SVG 导出透明 PNG，程序化绘制木托盘、背景与特效；音效由 Python 合成 WAV（`assets/resources/audio/`），无任何第三方游戏素材。
 
-## v0.6 水果解锁曲线与 20 关自然灾害章节（当前最新）
+## v0.7 商用体验升级（Gemini 方案接入，当前最新）
+
+来自 Gemini 对话《消消乐设计优化》的 9 个商用优化模块已按现有代码结构接入；完整对照表、适配原因和未照搬项见 [../docs/COMMERCIAL_UPGRADE_INTEGRATION.md](../docs/COMMERCIAL_UPGRADE_INTEGRATION.md)。
+
+- 新增 `assets/scripts/fx/AudioHapticManager.ts`：对象池音效 + 连消音阶爬升（7 个 ffmpeg 预生成的变调 `match3_p1…p7.wav`）+ 震动；`SoundManager` 保留旧 API 并委托。
+- 新增 `assets/scripts/fx/VfxManager.ts`：Lv3 / 双特效合体背景压暗 + 45ms 顿帧；衰减震屏；对象池果汁光斑；落地 Q 弹；目标栏弹性。
+- 新增 `assets/scripts/core/DdaAndStreakManager.ts`：连胜 2 送 1 / 3+ 送 2 个开局果力棋子；同关连败 2/3/5 次补位权重 1.10/1.25/1.45；≤3 个或 ≤20% 目标时失败弹窗提供本局一次免费“+5 步续命”。
+- 新增可选工具：`assets/scripts/core/LevelLoader.ts`（50 关/包 CDN 加载，未来 501+ 用）、`tools/calibrate_batch.cjs`（锯齿心流实验模板）、`tools/media_compress.py`（WebP / MP3 压缩，需手工确认资源格式后启用）。
+- 现状：`BoardRenderer / HazardView / HudController` 不整块替换（现有 GameView 已有更完整的棋盘、灾害与 HUD 实现，并通过 E2E），只接入其行为点；1–500 关仍使用已校准的平滑首通曲线，不套用锯齿百分比。
+- 测试：`test_core.cjs` 4,981 条断言 0 失败；`e2e_web.cjs` ALL PASSED；新增 `capture_commercial_upgrade.cjs` 浏览器验证连胜/连带/续命。
+
+## v0.6 水果解锁曲线与 20 关自然灾害章节（上一版）
 
 ### 1. 水果解锁规则
 - **第 1–10 关**：棋盘只有 **西瓜、香蕉、苹果**（3 色池），教学引导同步调整：

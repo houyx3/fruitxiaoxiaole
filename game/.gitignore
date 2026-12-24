@@ -41,3 +41,6 @@ tools/.qwen_out_ui4/
 tools/.qwen_out_ui5/
 tools/.ui_art_tmp/
 tools/.backup_fruits/
+
+tools/_run_*.cjs
+tools/_*.log

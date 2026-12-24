@@ -28,6 +28,8 @@ import {
 } from './core/types';
 import { COMBO_NAMES, SpecialKind, HazardEvent } from './core/types';
 import { FRUIT_META, PAL, hex } from './ui/Theme';
+import { SeededRng } from './core/rng';
+import { VfxManager } from './fx/VfxManager';
 import {
   ButtonRegistry,
   addG,
@@ -92,6 +94,10 @@ export class GameView {
   private lightningG: Graphics | null = null;
   private lightningLayerNode: Node | null = null;
   private iceTimer = 0;
+  private vfx!: VfxManager;
+  private startBoostersGranted = 0;
+  private revivedOnce = false;
+  private readonly attemptSeed: number;
 
   private cellSize: number;
   private gap: number;
@@ -141,7 +147,15 @@ export class GameView {
     this.guideActive = withGuide && level.id <= 3;
     this.guideSteps = buildGuideSteps(level.id);
     const seed = withGuide ? level.spawnSeed : attemptSeed;
+    this.attemptSeed = attemptSeed;
     this.engine = new Match3Engine(level, seed);
+    // DDA：连续失败后的“幸运掉落”系数（1 = 不启用）；引导关/首次尝试正常为 1。
+    this.engine.luckyDropFactor = app.dda.getLuckyDropFactor(level.id);
+    // 连胜开局奖励：第 2 连胜送 1 个、3 连胜及以上送 2 个 1 级果力棋子（引导关不送，避免打乱固定教学盘）。
+    if (!this.guideActive) {
+      const boost = app.dda.getStartBoosters();
+      if (boost.count > 0) this.applyStartBoosters(boost.count);
+    }
 
     this.gap = level.rows === 7 ? 5 : 4;
     this.cellSize = level.rows === 7 ? 82 : 72;
@@ -167,6 +181,7 @@ export class GameView {
     this.fruitLayer = makeNode('FruitLayer', clipBox, 0, 0, this.span, this.span);
     this.ringLayer = makeNode('RingLayer', this.boardRoot, 0, 0, this.span, this.span);
     this.fxBoardLayer = makeNode('BoardFxLayer', this.boardRoot, 0, 0, this.span + 120, this.span + 120);
+    this.vfx = new VfxManager(this.fxBoardLayer, this.boardRoot, app.frames['burst_glow'] || null, 24);
 
     const lLight = makeNode('LightningWarnLayer', this.ringLayer, 0, 0, this.span, this.span);
     this.lightningG = addG(lLight);
@@ -177,6 +192,7 @@ export class GameView {
     this.buildHud();
     this.buildBottomCards();
     this.buildInitialFruits();
+    this.syncAllSpecialDecos();
     this.syncAllFrozenVisuals();
     this.redrawWaterLayer();
     this.redrawLightningLayer();
@@ -189,6 +205,9 @@ export class GameView {
     this.bindBoardInput();
     this.resetRunningCounters();
     this.syncHudFromEngine(true);
+    if (this.startBoostersGranted > 0) {
+      showToast(this.app, '连胜奖励：开局送 ' + this.startBoostersGranted + ' 个果力棋子！');
+    }
 
     if (this.guideActive) {
       this.showCurrentGuideStep();
@@ -204,6 +223,9 @@ export class GameView {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.vfx) {
+      try { this.vfx.destroy(); } catch (_e) { /* already gone with root */ }
+    }
     // Resolve pending timers so no promise hangs forever (calls will see destroyed=true and exit).
     for (const t of this.timers) t.resolve();
     this.timers = [];
@@ -221,11 +243,17 @@ export class GameView {
 
   update(dt: number): void {
     if (this.destroyed) return;
+    // Hit-stop（顿帧）会短暂把 __vfxTimeScale 调到 0.1，让暂停安全计时器慢下来一点点。
+    let waitDt = dt;
+    try {
+      const ts = (globalThis as any).__vfxTimeScale;
+      if (typeof ts === 'number' && ts > 0) waitDt = dt * Math.min(1, ts);
+    } catch (_e) { /* ignore */ }
     // Timers (pause-aware: GameApp only calls update when not paused)
     if (this.timers.length > 0) {
       const keep: TimerItem[] = [];
       for (const t of this.timers) {
-        t.left -= dt;
+        t.left -= waitDt;
         if (t.left <= 0) t.resolve();
         else keep.push(t);
       }
@@ -725,6 +753,28 @@ export class GameView {
     this.runningCollected = {};
     for (const g of this.level.goals) this.runningCollected[g.fruit] = 0;
     this.runningScore = 0;
+  }
+
+  /** 连胜开局奖励：在棋盘随机普通水果上放 1~2 个 1 级果力棋子。 */
+  private applyStartBoosters(count: number): void {
+    const rng = new SeededRng(((this.attemptSeed ^ 0x51f15e) + this.level.id * 97) >>> 0);
+    const cells: Pos[] = [];
+    for (let r = 0; r < this.level.rows; r++) {
+      for (let c = 0; c < this.level.cols; c++) {
+        if (this.engine.grid[r][c] && this.engine.specials[r][c] === 'none' && !this.engine.frozen[r][c]) cells.push({ r, c });
+      }
+    }
+    for (let i = cells.length - 1; i > 0; i--) {
+      const j = rng.int(i + 1);
+      const t = cells[i];
+      cells[i] = cells[j];
+      cells[j] = t;
+    }
+    const grant = Math.min(count, cells.length);
+    for (let i = 0; i < grant; i++) {
+      this.engine.specials[cells[i].r][cells[i].c] = 'power';
+    }
+    this.startBoostersGranted = grant;
   }
 
   private syncHudFromEngine(initial = false): void {
@@ -1233,6 +1283,13 @@ export class GameView {
     const playedSounds = new Set<string>();
     const hasMega = powers.some((p) => p.combo === 'same');
     const hasMix = powers.some((p) => p.combo === 'mix');
+    const bigFocus = hasMega || powers.some((p) => p.level >= 3);
+    if (bigFocus) {
+      // 商用升级：Lv3 / 双特效合体前，背景压暗 + 短暂顿帧，让大招更有“蓄力”感。
+      this.vfx.playDimFocus(95, 0.22);
+      this.vfx.hitStop(45);
+    }
+    this.app.sound.vibrate(bigFocus ? 'heavy' : 'medium');
 
     for (const p of powers) {
       if (!playedSounds.has(p.fruit) && p.fruit === 'watermelon') {
@@ -1299,17 +1356,10 @@ export class GameView {
       }
     });
 
-    // Banner & impact shake
-    const base = new Vec3(0, this.BOARD_Y, 0);
-    Tween.stopAllByTarget(this.boardRoot);
+    // Banner & impact shake（改走 VfxManager，统一衰减震屏）
     const amp = hasMega ? 14 : powers.some((p) => p.level >= 3) ? 13 : powers.some((p) => p.level === 2) ? 10 : 6;
     const durS = hasMega ? 0.42 : 0.3;
-    tween(this.boardRoot)
-      .to(durS * 0.2, { position: new Vec3(base.x + amp, base.y - amp * 0.5, 0), scale: new Vec3(1.025, 1.025, 1) })
-      .to(durS * 0.2, { position: new Vec3(base.x - amp, base.y + amp * 0.5, 0) })
-      .to(durS * 0.2, { position: new Vec3(base.x + amp * 0.5, base.y, 0) })
-      .to(durS * 0.4, { position: base, scale: new Vec3(1, 1, 1) })
-      .start();
+    this.vfx.shake(amp, durS);
 
     if (hasMega) {
       const mp = powers.find((p) => p.combo === 'same')!;
@@ -2136,7 +2186,12 @@ export class GameView {
     // Floating score text with elastic pop
     this.spawnBouncyScore(`+${step.scoreGained}`, cx, cy + 12, step.index >= 1 || step.powers.length > 0);
 
-    this.app.sound.play(step.powers.length > 0 ? 'pop' : 'match3', step.powers.length > 0 ? 0.75 : 0.9, 40);
+    if (step.powers.length === 0) {
+      // 连消音阶爬升：cascade index 越高音调越高；同时带轻触感反馈。
+      this.app.sound.playMatch(step.index, 'match3');
+    } else {
+      this.app.sound.play('pop', 0.75, 40);
+    }
 
     // Accumulate running counters per cascade step for live HUD updates.
     for (const k of Object.keys(step.collectedDelta) as FruitType[]) {
@@ -2185,6 +2240,8 @@ export class GameView {
     // 4) Parabolic juice droplets + rotating star glints
     const dropsPerCell = clearedLen <= 6 ? 6 : clearedLen <= 16 ? 4 : clearedLen <= 30 ? 3 : 2;
     this.spawnParabolaDrops(x, y, colors, dropsPerCell);
+    // VfxManager 对象池果汁光斑（连消时不产生大量临时节点 GC）
+    this.vfx.spawnJuiceBurst(x, y, meta.color, clearedLen <= 6 ? 4 : clearedLen <= 16 ? 2 : 1, this.cellSize * 1.3);
 
     // 5) Fruit pop: squash & leap then burst outward (never just shrink to nothing)
     if (n && n.isValid) {
@@ -2289,8 +2346,7 @@ export class GameView {
         Tween.stopAllByTarget(op);
         if (sp.node.isValid) sp.node.destroy();
         if (chipNode && chipNode.isValid) {
-          Tween.stopAllByTarget(chipNode);
-          tween(chipNode).to(0.08, { scale: new Vec3(1.13, 1.13, 1) }).to(0.12, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+          VfxManager.playGoalHit(chipNode);
         }
       })
       .start();
@@ -2394,12 +2450,7 @@ export class GameView {
       if (!n || !n.isValid) continue;
       const icon = n.getChildByName('Icon');
       if (icon && icon.isValid) {
-        Tween.stopAllByTarget(icon);
-        tween(icon)
-          .to(0.05, { scale: new Vec3(1.13, 0.87, 1) })
-          .to(0.07, { scale: new Vec3(0.95, 1.06, 1) })
-          .to(0.06, { scale: new Vec3(1, 1, 1) })
-          .start();
+        VfxManager.playBounceLand(icon);
       }
     }
     this.syncAllFrozenVisuals();
@@ -2702,6 +2753,7 @@ export class GameView {
     }
     this.app.save.recordWin(this.level.id, this.engine.stars, this.engine.score, this.bestTier);
     this.app.save.persist();
+    this.app.dda.onLevelWin(this.level.id);
 
     // Remaining-moves bonus celebration ("剩余步数狂欢"): stars fly to score card, moves count down, score climbs.
     this.winStage = 'afterSave';
@@ -2755,6 +2807,7 @@ export class GameView {
 
   private handleLose(): void {
     this.inputLocked = true;
+    this.app.dda.onLevelFail(this.level.id);
     this.app.sound.play('fail', 0.85);
     this.showLoseModal();
   }
@@ -2941,6 +2994,38 @@ export class GameView {
       const gx = gp.length === 1 ? 0 : i === 0 ? -135 : 135;
       makeLabel(box, `还差 ${FRUIT_META[item.fruit].name} × ${item.remaining}`, gx, 4, { fontSize: 20, color: hex('#B35A32'), width: 270 });
     });
+
+    // DDA 复活：只差最后 ≤3 个 / ≤20% 目标时，本局免费 +5 步继续挑战一次。
+    const totalRemaining = gp.reduce((sum, item) => sum + item.remaining, 0);
+    const totalTargets = gp.reduce((sum, item) => sum + item.target, 0);
+    if (!this.revivedOnce && this.app.dda.shouldOfferRevive(totalRemaining, totalTargets)) {
+      makeButton(box, {
+        id: 'fail_revive',
+        x: 0,
+        y: -118,
+        w: 420,
+        h: 72,
+        text: '免费续命 · +5 步',
+        fontSize: 25,
+        skin: 'skin_gold',
+        bg: PAL.gold,
+        lip: hex('#D98E1E'),
+        border: hex('#B97B22'),
+        textColor: hex('#5E3B12'),
+        onClick: () => {
+          m.close(false);
+          this.modalHandle = null;
+          this.revivedOnce = true;
+          this.engine.status = 'playing';
+          this.engine.movesLeft = 5;
+          this.engine.luckyDropFactor = this.app.dda.getLuckyDropFactor(this.level.id);
+          this.syncHudFromEngine(true);
+          this.inputLocked = false;
+          this.app.sound.play('star', 0.9);
+          showToast(this.app, '续命成功！再战 +5 步');
+        },
+      });
+    }
 
     makeButton(box, {
       id: 'fail_home',
@@ -3334,6 +3419,24 @@ export class GameView {
     return { a: cells[0], b: cells[1] };
   }
 
+  /** E2E / QA helper：强制进入“只差最后一点目标”的失败状态，用于验证 DDA 免费 +5 步续命弹窗。 */
+  debugForceNearLose(): boolean {
+    if (this.destroyed) return false;
+    this.guideActive = false;
+    this.guideKind = 'none';
+    this.tutorial.hideAll();
+    for (const g of this.level.goals) {
+      this.engine.collected[g.fruit] = Math.max(0, g.count - 1);
+    }
+    this.engine.movesLeft = 0;
+    this.engine.status = 'lost';
+    this.engine.stars = 0;
+    this.engine.score = this.engine.baseScore;
+    this.syncHudFromEngine(true);
+    this.handleLose();
+    return true;
+  }
+
   getDebugState(): Record<string, unknown> {
     const specialsList: { r: number; c: number; kind: SpecialKind; fruit: FruitType }[] = [];
     for (let r = 0; r < this.level.rows; r++) {
@@ -3372,6 +3475,11 @@ export class GameView {
       lightningMarksCount: (this.engine.lightningMarks || []).length,
       hazard: this.level.hazard || 'none',
       poolFruits: this.level.fruits.slice(),
+      winStreak: this.app.dda.getWinStreak(),
+      failsThisLevel: this.app.dda.getConsecutiveFails(this.level.id),
+      startBoostersGranted: this.startBoostersGranted,
+      revivedOnce: this.revivedOnce,
+      luckyDropFactor: this.engine.luckyDropFactor,
     };
   }
 }

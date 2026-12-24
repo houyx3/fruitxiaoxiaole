@@ -14,6 +14,7 @@ import {
 } from 'cc';
 import { SoundManager } from './SoundManager';
 import { SaveManager } from './SaveData';
+import { DdaAndStreakManager } from './core/DdaAndStreakManager';
 import { ButtonRegistry, makeLabel, makeNode, setUISkins } from './ui/UI';
 import type { FruitType } from './core/types';
 import { PAL } from './ui/Theme';
@@ -32,6 +33,7 @@ export class GameApp extends Component {
   frames: Record<string, SpriteFrame> = {};
   sound!: SoundManager;
   save!: SaveManager;
+  dda!: DdaAndStreakManager;
   screenLayer!: Node;
   fxLayer!: Node;
   guideLayer!: Node;
@@ -57,6 +59,7 @@ export class GameApp extends Component {
 
     this.save = new SaveManager();
     this.sound = new SoundManager(this.node, this.save);
+    this.dda = new DdaAndStreakManager();
 
     this.screenLayer = makeNode('ScreenLayer', this.node, 0, 0, 720, 1280);
     this.fxLayer = makeNode('FxLayer', this.node, 0, 0, 720, 1280);
@@ -256,6 +259,7 @@ export class GameApp extends Component {
           homeIntroActive: !!(hv && hv.isIntroActive()),
           tutorialDone: { ...self.save.data.tutorialDone },
           soundOn: self.save.data.soundOn,
+          winStreak: self.dda.getWinStreak(),
         };
       },
       buttonPoint(id: string): { x: number; y: number } | null {
@@ -294,6 +298,10 @@ export class GameApp extends Component {
         if (!self.gameView) return null;
         if (!FRUIT_KEYS.includes(fruit as FruitType)) return null;
         return self.gameView.placeTestSpecialPair(fruit as FruitType);
+      },
+      debugForceNearLose(): boolean {
+        if (!self.gameView) return false;
+        return self.gameView.debugForceNearLose();
       },
       /** Run pure-logic Bot simulation from browser console for extra verification. */
       simulateLevel(levelId: number, runs = 200): Record<string, unknown> {

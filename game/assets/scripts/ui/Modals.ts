@@ -308,6 +308,7 @@ export function openGuideModal(app: GameApp): void {
         app.sound.play('pop', 0.8);
       } else {
         app.save.resetAll();
+        app.dda.reset();
         m.close(false);
         app.showHome();
         showToast(app, '进度已重置，新手引导已恢复');
