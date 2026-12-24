@@ -56,7 +56,7 @@ export class HomeView {
     const scale = Math.max(vs.width / 1080, vs.height / 1920);
     const bw = 1080 * scale;
     const bh = 1920 * scale;
-    makeSprite(this.root, this.app.frames['bg_home_autumn'] || this.app.frames['bg_home'] || null, 0, 0, bw, bh, 'BgHomeArt');
+    makeSprite(this.root, this.app.frames['bg_home_autumn'] || null, 0, 0, bw, bh, 'BgHomeArt');
 
     // Soft drifting light petals / sparkles on top of painted background.
     for (let i = 0; i < 9; i++) {

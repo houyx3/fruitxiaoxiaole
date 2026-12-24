@@ -94,11 +94,12 @@ export class GameApp extends Component {
       'star_gold', 'star_empty', 'lock_gold', 'btn_pause', 'btn_hint', 'btn_sound_on', 'btn_sound_off',
       'btn_home', 'btn_close', 'btn_help', 'btn_gear', 'trophy', 'gift', 'crown', 'gem', 'check_green',
       'scissors', 'basket', 'juice', 'skin_gold', 'skin_green', 'skin_cream', 'skin_blue', 'skin_red',
-      'skin_grey', 'panel_cream', 'panel_wood', 'bar_gold', 'logo_banner', 'bg_home', 'bg_game',
+      'skin_grey', 'panel_cream', 'panel_wood', 'bar_gold', 'logo_banner',
       'beam_glow', 'beam_solid', 'shock_ring', 'burst_glow', 'crescent_blade', 'star_ray', 'juice_splat',
       'step_plaque', 'goal_plaque', 'branch_bar', 'maple_leaf', 'cloud_puff',
       'prop_shuffle', 'prop_clock', 'prop_hammer', 'prop_wand', 'bubble_btn', 'plus_badge',
       'bg_level_autumn', 'bg_home_autumn', 'water_drop', 'slash_ribbon', 'star_lance', 'moon_blade',
+      'icon_typhoon', 'icon_hail', 'icon_lightning',
     ];
     const spriteJobs: [string, string][] = [
       ...FRUIT_KEYS.map((k): [string, string] => [k, `textures/fruits/${k}/spriteFrame`]),
@@ -172,6 +173,17 @@ export class GameApp extends Component {
       }
     }
     ButtonRegistry.clear();
+  }
+
+  private onGameHide(): void {
+    // Cocos game event hook on backgrounding (pause-aware timers already clamp dt)
+  }
+
+  private onGameShow(): void {
+    // Ensure board view matches engine grid after returning from background tab / app
+    if (this.gameView && this.gameView.onAppResumeFromBackground) {
+      this.gameView.onAppResumeFromBackground();
+    }
   }
 
   showHome(): void {
@@ -323,6 +335,9 @@ export class GameApp extends Component {
       levelsCount: 500,
       startLevelById(id: number): void {
         self.startLevel(id, id <= 3);
+      },
+      simulateResume(): void {
+        self.onGameShow();
       },
     };
   }

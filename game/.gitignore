@@ -44,3 +44,6 @@ tools/.backup_fruits/
 
 tools/_run_*.cjs
 tools/_*.log
+
+tools/.asset_archive/
+tools/.bench-cjs/

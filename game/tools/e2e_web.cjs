@@ -614,6 +614,10 @@ async function main() {
     if (st.modalOpen || st.poolFruits.length !== 4 || !st.poolFruits.includes('starfruit') || st.poolFruits.includes('cherry')) {
       throw new Error('L11 unlock pool check failed: ' + JSON.stringify(st.poolFruits));
     }
+    if (!st.specials.some((sp) => sp.fruit === 'starfruit' && sp.kind === 'power')) {
+      throw new Error('L11 should start with a gifted starfruit Lv1 power tile (new-fruit welcome gift)');
+    }
+    console.log('L11 welcome gift verified: starfruit power tile on board.');
     await shot('unlock_11_starfruit_board');
 
     await evalJs('window.__gameDebug.startLevelById(20)');
@@ -625,6 +629,10 @@ async function main() {
     if (st.modalOpen || st.poolFruits.length !== 5 || !st.poolFruits.includes('cherry')) {
       throw new Error('L20 unlock cherry pool check failed: ' + JSON.stringify(st.poolFruits));
     }
+    if (!st.specials.some((sp) => sp.fruit === 'cherry' && sp.kind === 'power')) {
+      throw new Error('L20 should start with a gifted cherry Lv1 power tile (new-fruit welcome gift)');
+    }
+    console.log('L20 welcome gift verified: cherry power tile on board.');
     await shot('unlock_20_cherry_board');
 
     // ---------------- Hazard chapters via Level Map UI (chapter 2 typhoon) ----------------
@@ -647,7 +655,13 @@ async function main() {
     if (!st.modalOpen) throw new Error('Map level 25 click did not open prep modal');
     await shot('hz_25_typhoon_prep');
     await clickButton('prep_start', 900);
-    st = await waitFor((s) => s.screen === 'game' && s.levelId === 25 && s.hazard === 'typhoon', 15000, 'L25 typhoon level entered');
+    st = await waitFor((s) => s.screen === 'game' && s.levelId === 25, 15000, 'L25 screen entered');
+    if (st.modalOpen) {
+      await sleep(350);
+      await shot('hz_typhoon_intro_modal');
+      await clickButton('hazard_intro_ok', 600);
+    }
+    st = await waitFor((s) => s.screen === 'game' && s.levelId === 25 && s.hazard === 'typhoon' && !s.modalOpen && !s.inputLocked, 15000, 'L25 typhoon ready');
 
     const playFreeMoves = async (count, stopWhen) => {
       for (let i = 0; i < count; i++) {
@@ -671,24 +685,44 @@ async function main() {
     st = await playFreeMoves(8, (s) => s.movesLeft <= 16);
     await shot('hz_25_typhoon_board');
 
+    const dismissHazardIntro = async (lvId, hz, shotName) => {
+      let s = await waitFor((x) => x.screen === 'game' && x.levelId === lvId && x.hazard === hz, 15000, 'hazard level ' + lvId);
+      if (s.modalOpen) {
+        await sleep(300);
+        if (shotName) await shot(shotName);
+        await clickButton('hazard_intro_ok', 600);
+      }
+      return waitFor((x) => x.screen === 'game' && x.levelId === lvId && x.hazard === hz && !x.modalOpen && !x.inputLocked, 15000, 'hazard ' + lvId + ' ready');
+    };
+
     // Rain chapter (45): water tiles visible + water goal icon
     await evalJs('window.__gameDebug.startLevelById(45)');
-    st = await waitFor((s) => s.screen === 'game' && s.levelId === 45 && s.hazard === 'rain' && !s.inputLocked, 15000, 'L45 rain ready');
+    st = await dismissHazardIntro(45, 'rain');
     if (st.waterTilesCount <= 0) throw new Error('Rain level 45 should start with water tiles');
     await shot('hz_45_rain_water_board');
 
     // Hail chapter (65): play until frozen tiles appear
     await evalJs('window.__gameDebug.startLevelById(65)');
-    st = await waitFor((s) => s.screen === 'game' && s.levelId === 65 && s.hazard === 'hail' && !s.inputLocked, 15000, 'L65 hail ready');
+    st = await dismissHazardIntro(65, 'hail', 'hz_hail_intro_modal');
     st = await playFreeMoves(8, (s) => (s.frozenCount || 0) > 0);
     if ((st.frozenCount || 0) <= 0) throw new Error('Hail level 65 did not freeze any fruits within 8 moves');
     await sleep(400);
     await shot('hz_65_hail_frozen_board');
     console.log('Hail level verified frozenCount =', st.frozenCount);
 
+    // Background resume simulation: grid unchanged and no crash
+    const gridBeforeResume = JSON.stringify(st.grid);
+    await evalJs('window.__gameDebug.simulateResume()');
+    await sleep(250);
+    const stAfterResume = await getState();
+    if (JSON.stringify(stAfterResume.grid) !== gridBeforeResume) throw new Error('simulateResume changed engine grid unexpectedly');
+    console.log('Background resume sync verified (grid unchanged, 0 errors).');
+
     // Lightning chapter (85): warning marks on board immediately
     await evalJs('window.__gameDebug.startLevelById(85)');
-    st = await waitFor((s) => s.screen === 'game' && s.levelId === 85 && s.hazard === 'lightning' && !s.inputLocked, 15000, 'L85 lightning ready');
+    const preL85 = await waitFor((s) => s.screen === 'game' && s.levelId === 85 && s.hazard === 'lightning', 15000, 'L85 entered');
+    if (!preL85.modalOpen) throw new Error('Expected first-time lightning hazard intro modal on L85');
+    st = await dismissHazardIntro(85, 'lightning');
     if ((st.lightningMarksCount || 0) < 2) throw new Error('Lightning level should have warning marks on entry');
     await shot('hz_85_lightning_warning_board');
     st = await playFreeMoves(6, (s) => (s.lightningMarksCount || 0) >= 2 && s.movesLeft <= 20);

@@ -85,14 +85,14 @@ export class DdaAndStreakManager {
   }
 
   /**
-   * 获取动态难度补偿系数（用于补位掉落权重）
-   * 返回 > 1 表示提高「棋盘上出现最多的颜色」的补位权重，帮助凑出 4 连 / 5 连。
+   * 获取动态难度补偿系数（用于补位掉落权重，且引擎只对未完成的水果目标颜色加权）
+   * 安全收敛（Gemini 评审建议）：1–20 关（新手与水果解锁期）返回 1.0 不启用；上限收敛到 1.15。
    */
   public getLuckyDropFactor(levelId: number): number {
+    if (levelId <= 20) return 1.0;
     const fails = this.state.consecutiveFails[String(levelId)] || 0;
-    if (fails >= 5) return 1.45;
-    if (fails >= 3) return 1.25;
-    if (fails >= 2) return 1.1;
+    if (fails >= 5) return 1.15;
+    if (fails >= 3) return 1.08;
     return 1.0;
   }
 

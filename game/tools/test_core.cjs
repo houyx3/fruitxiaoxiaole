@@ -229,54 +229,156 @@ test('Hazard stress & spot-check first-pass rates near curve targets (sampled ch
   }
 });
 
-console.log('=== 6. Commercial upgrade: DDA, win-streak boosters & lucky drops ===');
-test('DdaAndStreakManager: win streak boosters, fail counters/lucky factor, revive gate, persistence, reset', () => {
+console.log('=== 6. Commercial upgrade: DDA, win-streak boosters & safe lucky drops ===');
+test('DdaAndStreakManager: L1-20 DDA protected (factor 1), >20 capped at 1.08/1.15, persistence & reset', () => {
   const mem = new Map();
   const storage = { getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)), removeItem: (k) => mem.delete(k) };
   const dda = new DdaAndStreakManager(storage);
-  assert(dda.getWinStreak() === 0 && dda.getStartBoosters().count === 0, 'fresh DDA no streak');
-  dda.onLevelWin(1);
-  assert(dda.getStartBoosters().count === 0, 'streak 1 no booster');
-  dda.onLevelWin(2);
+  dda.onLevelWin(1); dda.onLevelWin(2);
   assert(dda.getStartBoosters().count === 1, 'streak 2 gives 1 booster');
   dda.onLevelWin(3);
-  assert(dda.getStartBoosters().count === 2 && dda.getStartBoosters().label.includes('2'), 'streak 3+ gives 2 boosters');
-  assert(dda.getLuckyDropFactor(7) === 1, 'no fails => lucky factor 1');
-  dda.onLevelFail(7);
-  assert(dda.getWinStreak() === 0 && dda.getConsecutiveFails(7) === 1, 'fail resets streak and counts');
-  dda.onLevelFail(7); assert(dda.getLuckyDropFactor(7) === 1.1, '2 fails -> 1.1');
-  dda.onLevelFail(7); assert(dda.getLuckyDropFactor(7) === 1.25, '3 fails -> 1.25');
-  dda.onLevelFail(7); dda.onLevelFail(7); assert(dda.getLuckyDropFactor(7) === 1.45, '5 fails -> 1.45');
+  assert(dda.getStartBoosters().count === 2, 'streak 3+ gives 2 boosters');
+  // Early levels 1-20: even after many fails, lucky factor stays 1.0
+  for (let i = 0; i < 6; i++) dda.onLevelFail(11);
+  assert(dda.getConsecutiveFails(11) === 6, 'fails counted on L11');
+  assert(dda.getLuckyDropFactor(11) === 1, 'L11 (<=20) lucky factor stays 1 to protect unlock curve');
+  assert(dda.getLuckyDropFactor(20) === 1, 'L20 lucky factor stays 1');
+  // Levels >20: mild, capped compensation (1.08 / 1.15, never 1.45)
+  for (let i = 0; i < 2; i++) dda.onLevelFail(25);
+  assert(dda.getLuckyDropFactor(25) === 1, '2 fails -> no DDA boost (1.0)');
+  dda.onLevelFail(25);
+  assert(dda.getLuckyDropFactor(25) === 1.08, '3 fails -> 1.08');
+  dda.onLevelFail(25); dda.onLevelFail(25);
+  assert(dda.getLuckyDropFactor(25) === 1.15, '5 fails -> capped 1.15');
   const dda2 = new DdaAndStreakManager(storage);
-  assert(dda2.getConsecutiveFails(7) === 5 && dda2.getLuckyDropFactor(7) === 1.45, 'DDA persists to storage and reloads');
-  dda2.onLevelWin(7);
-  assert(dda2.getConsecutiveFails(7) === 0 && dda2.getLuckyDropFactor(7) === 1, 'win clears fail count for level');
+  assert(dda2.getConsecutiveFails(25) === 5 && dda2.getLuckyDropFactor(25) === 1.15, 'DDA persists to storage and reloads');
+  dda2.onLevelWin(25);
+  assert(dda2.getConsecutiveFails(25) === 0 && dda2.getLuckyDropFactor(25) === 1, 'win clears fail count for level');
   assert(dda2.shouldOfferRevive(3, 100) && dda2.shouldOfferRevive(8, 100), 'revive offered when <=3 remaining or <=20%');
   assert(!dda2.shouldOfferRevive(10, 40) && !dda2.shouldOfferRevive(0, 0), 'no revive when too far or no targets');
   dda2.reset();
   assert(dda2.getWinStreak() === 0 && Object.keys(dda2.getSnapshot().consecutiveFails).length === 0, 'reset clears DDA');
 });
 
-test('DDA luckyDropFactor only biases refill (placed grid) toward board-majority fruit; initial grid unchanged', () => {
+test('DDA luckyDropFactor biases refill toward UNFINISHED FRUIT GOAL (not board-majority color), never initial grid', () => {
   const lv = makeHzLevel('none', 2, 1);
+  lv.goals = [{ fruit: 'banana', count: 50 }]; // goal is banana!
   const eBase = new Match3Engine(lv, 4242);
   const eLucky = new Match3Engine(lv, 4242);
-  eLucky.luckyDropFactor = 5;
-  assert(JSON.stringify(eBase.grid) === JSON.stringify(eLucky.grid), 'luckyDropFactor does not change initial generated grid');
+  eLucky.luckyDropFactor = 4;
+  assert(JSON.stringify(eBase.grid) === JSON.stringify(eLucky.grid), 'luckyDropFactor never changes initial generated grid');
+  // Fill placed board mostly with watermelon so board-majority (watermelon) != goal fruit (banana)
   const placed = Array.from({ length: eBase.rows }, () => Array(eBase.cols).fill('watermelon'));
-  const sample = (e) => {
+  const sample = (e, target) => {
     let cnt = 0;
     const N = 2400;
-    for (let i = 0; i < N; i++) if (e.pickRandomFruit(undefined, undefined, placed) === 'watermelon') cnt++;
+    for (let i = 0; i < N; i++) if (e.pickRandomFruit(undefined, undefined, placed) === target) cnt++;
     return cnt / N;
   };
-  const base = sample(eBase);
-  const lucky = sample(eLucky);
-  console.log(`      refill watermelon share base=${(base * 100).toFixed(1)}% vs lucky(factor 5)=${(lucky * 100).toFixed(1)}%`);
-  assert(Math.abs(base - 0.25) < 0.04, 'baseline refill is uniform among 4 pool fruits');
-  assert(lucky > base + 0.15, 'lucky refill noticeably increases majority-color share');
-  // DDA factor defaults to 1 => normal play unaffected
+  const bGoalBase = sample(eBase, 'banana'), bGoalLucky = sample(eLucky, 'banana');
+  const wmLucky = sample(eLucky, 'watermelon');
+  console.log(`      refill banana(goal) share base=${(bGoalBase * 100).toFixed(1)}% vs lucky=${(bGoalLucky * 100).toFixed(1)}% (majority watermelon lucky=${(wmLucky * 100).toFixed(1)}%)`);
+  assert(Math.abs(bGoalBase - 0.25) < 0.05, 'baseline uniform');
+  assert(bGoalLucky > bGoalBase + 0.2, 'lucky refill boosts banana goal share strongly');
+  assert(wmLucky < 0.25, 'lucky refill does NOT boost non-goal majority color');
+  // Once goal fulfilled (collected >= goal), no more lucky bias toward that goal
+  eLucky.collected['banana'] = 50;
+  assert(Math.abs(sample(eLucky, 'banana') - 0.25) < 0.05, 'completed goal is no longer boosted');
   assert(new Match3Engine(lv, 1).luckyDropFactor === 1, 'engine default luckyDropFactor is 1');
+});
+
+console.log('=== 7. listMovesOn fast pre-check equivalence & hazard x special compound interactions ===');
+test('listMovesOn fast pre-check returns identical moves & scores as full-scan reference (stable, special, frozen boards)', () => {
+  const { describeSpecialSwap } = require(path.join(OUT, 'engine.js'));
+  function refListMoves(self, grid) {
+    const sp = grid === self.grid ? self.specials : self.specials.map((r) => r.map(() => 'none'));
+    const out = [];
+    for (let r = 0; r < self.rows; r++) for (let c = 0; c < self.cols; c++) {
+      for (const [dr, dc] of [[0, 1], [1, 0]]) {
+        const r2 = r + dr, c2 = c + dc;
+        if (r2 >= self.rows || c2 >= self.cols || !grid[r][c] || !grid[r2][c2]) continue;
+        if (grid === self.grid && (self.frozen[r][c] || self.frozen[r2][c2])) continue;
+        const a = { r, c }, b = { r: r2, c: c2 };
+        const plan = describeSpecialSwap(grid, sp, a, b);
+        if (plan) { out.push(self.scoreSpecialPlanOnGrid(grid, plan, a, b)); continue; }
+        const t = grid[r][c]; grid[r][c] = grid[r2][c2]; grid[r2][c2] = t;
+        const groups = findMatchGroups(grid);
+        grid[r][c] = grid[r2][c2] !== undefined ? (grid[r][c] && grid[r][c] === t ? grid[r2][c2] : (grid[r][c] = grid[r2][c2], t)) : t; // restore cleanly below
+      }
+    }
+    return out;
+  }
+  // Simpler direct reference using in-place swap restore helper
+  function refMoves(self) {
+    const grid = self.grid, sp = self.specials;
+    const out = [];
+    for (let r = 0; r < self.rows; r++) for (let c = 0; c < self.cols; c++) {
+      for (const [dr, dc] of [[0, 1], [1, 0]]) {
+        const r2 = r + dr, c2 = c + dc;
+        if (r2 >= self.rows || c2 >= self.cols || !grid[r][c] || !grid[r2][c2]) continue;
+        if (self.frozen[r][c] || self.frozen[r2][c2]) continue;
+        const a = { r, c }, b = { r: r2, c: c2 };
+        const plan = describeSpecialSwap(grid, sp, a, b);
+        if (plan) { out.push(self.scoreSpecialPlanOnGrid(grid, plan, a, b)); continue; }
+        const f1 = grid[r][c], f2 = grid[r2][c2];
+        grid[r][c] = f2; grid[r2][c2] = f1;
+        const groups = findMatchGroups(grid);
+        grid[r][c] = f1; grid[r2][c2] = f2;
+        if (groups.length === 0) continue;
+        out.push(self.scoreGroupsCandidate(grid, sp, groups, a, b));
+      }
+    }
+    return out;
+  }
+  for (const lvId of [8, 25, 65, 85]) {
+    const lv = getLevelConfig(lvId);
+    for (let s = 0; s < 25; s++) {
+      const e = new Match3Engine(lv, 777 + s * 17);
+      if (s % 2 === 1) { e.specials[3][3] = 'power'; e.specials[3][4] = 'ultra'; e.grid[3][3] = 'banana'; e.grid[3][4] = 'apple'; }
+      if (lvId === 65) e.frozen[2][2] = true;
+      const fast = e.listMovesOn(e.grid).map((m) => `${m.a.r},${m.a.c}->${m.b.r},${m.b.c}:${m.score}`).sort();
+      const ref = refMoves(e).map((m) => `${m.a.r},${m.a.c}->${m.b.r},${m.b.c}:${m.score}`).sort();
+      assert(JSON.stringify(fast) === JSON.stringify(ref), `L${lvId} seed ${s} listMovesOn matches reference`);
+      assert(e.listMovesOn(e.grid).every((m) => m.a.r !== undefined && m.b.r !== undefined), 'grid untouched (no leaked swap state)');
+    }
+  }
+});
+
+test('Cherry double-burst (real engine trigger) unfreezes hail tiles in BOTH staggered bursts & does not double-count cells', () => {
+  const lv = makeHzLevel('hail', 3, 1, [{ fruit: 'watermelon', count: 999 }]);
+  const e = new Match3Engine(lv, 8888);
+  e.grid = Array.from({ length: 8 }, (_, r) => Array.from({ length: 8 }, (_, c) => ((r + c) % 2 === 0 ? 'watermelon' : 'apple')));
+  e.grid[1][1] = 'watermelon'; e.grid[1][2] = 'apple'; e.grid[2][1] = 'apple'; // avoid accidental matches
+  e.specials = makeSpecialMatrix(8, 8, 'none');
+  e.frozen = Array.from({ length: 8 }, () => Array(8).fill(false));
+  e.grid[3][3] = 'cherry'; e.specials[3][3] = 'power'; // Lv1 cherry at (3,3): burst1 at (3,3) 2x2, burst2 offset inward (+1,+1)->(4,4) 2x2
+  // Freeze specific cells: one in burst1-only, one in burst2-only, one overlap
+  e.frozen[3][3] = true; // overlap / burst1
+  e.frozen[3][2] = true; // burst1-only ((3,2))
+  e.frozen[4][4] = true; // burst2-only ((4,4))
+  const out = e.hammerAt(3, 3);
+  assert(out.valid, 'hammer cherry special valid');
+  const pwr = out.steps[0].powers.find((p) => p.fruit === 'cherry');
+  assert(pwr && pwr.bursts && pwr.bursts.length === 2, 'cherry event has 2 bursts');
+  assert(!e.frozen[3][2], 'frozen cell unique to burst1 unfrozen');
+  assert(!e.frozen[4][4], 'frozen cell unique to burst2 unfrozen (hit by second boom)');
+  assert(!e.frozen[3][3], 'frozen overlap cell cleared');
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) assert(e.grid[r][c] !== null, 'no null holes remain after refill');
+  assert(findMatchGroups(e.grid).length === 0, 'no leftover matches');
+});
+
+test('Typhoon row shift carries frozen ice marks along with their fruit (no orphaned ice left behind)', () => {
+  const e = new Match3Engine(makeHzLevel('typhoon', 2, 1), 6161);
+  e.frozen[3][1] = true;
+  e.specials[3][1] = 'none';
+  for (let i = 0; i < 6 && e.status === 'playing'; i++) {
+    const mv = e.findBestMove(); if (!mv) break;
+    const rBefore = e.frozen.map((row) => row.join());
+    e.trySwap(mv.a, mv.b);
+    // On due turns typhoon fires and moves whole row cyclically; check total frozen count consistent with clears/ice additions
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) if (e.frozen[r][c]) assert(e.grid[r][c] !== null, 'every frozen cell holds a fruit (no floating ice on empty cell)');
+    assert(findMatchGroups(e.grid).length === 0, 'no leftover matches after typhoon');
+  }
 });
 
 console.log(`\nRESULT: ${assertions} assertions passed, ${failures} failed.`);

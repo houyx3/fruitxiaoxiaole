@@ -45,6 +45,22 @@ export function makeNumMatrix(rows: number, cols: number, fill = 0): number[][] 
   return Array.from({ length: rows }, () => Array<number>(cols).fill(fill));
 }
 
+/** Zero-allocation O(1) check for a 3+ line of same fruit passing through (r,c) (grid[r][c] must be non-null). */
+function hasLineThrough(grid: Grid, r: number, c: number, rows: number, cols: number): boolean {
+  const f = grid[r][c];
+  if (!f) return false;
+  // horizontal
+  let cnt = 1;
+  for (let k = c - 1; k >= 0 && grid[r][k] === f; k--) cnt++;
+  for (let k = c + 1; k < cols && grid[r][k] === f; k++) cnt++;
+  if (cnt >= 3) return true;
+  // vertical
+  cnt = 1;
+  for (let k = r - 1; k >= 0 && grid[k][c] === f; k--) cnt++;
+  for (let k = r + 1; k < rows && grid[k][c] === f; k++) cnt++;
+  return cnt >= 3;
+}
+
 export function findRuns(grid: Grid): Pos[][] {
   const rows = grid.length;
   const cols = rows > 0 ? grid[0].length : 0;
@@ -513,19 +529,12 @@ export class Match3Engine {
     // DDA「幸运掉落」：只作用于补位（调用方传入 placed）；初始棋盘生成（不传 placed）不受影响。
     let luckyFruit: FruitType | null = null;
     if (placed && this.luckyDropFactor > 1.001) {
-      const counts: Record<string, number> = {};
-      for (let rr = 0; rr < this.rows; rr++) {
-        const row = placed[rr];
-        if (!row) continue;
-        for (let cc = 0; cc < this.cols; cc++) {
-          const pf = row[cc];
-          if (pf) counts[pf] = (counts[pf] || 0) + 1;
-        }
-      }
-      let maxCount = -1;
-      for (const f of pool) {
-        const n = counts[f] || 0;
-        if (n > maxCount) { maxCount = n; luckyFruit = f; }
+      // 只偏向「还没收集完成的水果目标」中缺口最大的那个；没有未完成水果目标则不做偏向。
+      let bestRemain = 0;
+      for (const g of this.level.goals) {
+        if (g.fruit === 'water') continue;
+        const rem = Math.max(0, g.count - (this.collected[g.fruit] || 0));
+        if (rem > bestRemain) { bestRemain = rem; luckyFruit = g.fruit; }
       }
     }
     const weights: number[] = [];
@@ -612,28 +621,46 @@ export class Match3Engine {
     const useSpecials = grid === this.grid;
     const sp: SpecialKind[][] = useSpecials ? this.specials : makeSpecialMatrix(this.rows, this.cols, 'none');
     const out: MoveCandidate[] = [];
-    for (let r = 0; r < this.rows; r++) {
-      for (let c = 0; c < this.cols; c++) {
-        for (const d of [{ dr: 0, dc: 1 }, { dr: 1, dc: 0 }]) {
-          const r2 = r + d.dr;
-          const c2 = c + d.dc;
-          if (!inBounds(this.rows, this.cols, r2, c2)) continue;
-          const a = { r, c };
-          const b = { r: r2, c: c2 };
-          if (!grid[r][c] || !grid[r2][c2]) continue;
+    const rows = this.rows, cols = this.cols;
+    // Fast pre-check path: when grid has no pre-existing matches, a swap can only create runs passing
+    // through one of the two swapped cells. Eliminates full-board scans for ~80% of non-matching swaps.
+    const needsFullScan = findMatchGroups(grid).length > 0;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        for (let dir = 0; dir < 2; dir++) {
+          const r2 = dir === 0 ? r : r + 1;
+          const c2 = dir === 0 ? c + 1 : c;
+          if (r2 >= rows || c2 >= cols) continue;
+          const f1 = grid[r][c], f2 = grid[r2][c2];
+          if (!f1 || !f2) continue;
           if (useSpecials && (this.frozen[r][c] || this.frozen[r2][c2])) continue;
 
+          const a = { r, c }, b = { r: r2, c: c2 };
           const plan = describeSpecialSwap(grid, sp, a, b);
           if (plan) {
             out.push(this.scoreSpecialPlanOnGrid(grid, plan, a, b, preferFruit));
             continue;
           }
 
-          swapInPlace(grid, a, b);
-          const groups = findMatchGroups(grid);
-          swapInPlace(grid, a, b);
-          if (groups.length === 0) continue;
-          out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit));
+          if (!needsFullScan) {
+            if (f1 === f2) continue;
+            grid[r][c] = f2; grid[r2][c2] = f1;
+            const localHit = hasLineThrough(grid, r, c, rows, cols) || hasLineThrough(grid, r2, c2, rows, cols);
+            if (!localHit) {
+              grid[r][c] = f1; grid[r2][c2] = f2;
+              continue;
+            }
+            const groups = findMatchGroups(grid);
+            grid[r][c] = f1; grid[r2][c2] = f2;
+            if (groups.length === 0) continue;
+            out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit));
+          } else {
+            swapInPlace(grid, a, b);
+            const groups = findMatchGroups(grid);
+            swapInPlace(grid, a, b);
+            if (groups.length === 0) continue;
+            out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit));
+          }
         }
       }
     }

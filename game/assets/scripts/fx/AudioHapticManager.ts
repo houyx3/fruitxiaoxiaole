@@ -15,6 +15,7 @@ export type HapticStrength = 'light' | 'medium' | 'heavy';
  */
 export class AudioHapticManager {
   private sfxPool: AudioSource[] = [];
+  private voiceCursor = 0;
   private lastPlayTime = new Map<string, number>();
   private enabled = true;
   private comboScale = [1.0, 1.06, 1.12, 1.19, 1.26, 1.33, 1.41, 1.5];
@@ -54,7 +55,12 @@ export class AudioHapticManager {
     if (now - (this.lastPlayTime.get(key) || -1e9) < minIntervalMs) return;
     const clip = this.clips.get(key);
     if (!clip) return;
-    const src = this.sfxPool.find((s) => !s.playing) || this.sfxPool[0];
+    let src = this.sfxPool.find((s) => !s.playing);
+    if (!src) {
+      // 全部声道忙时轮询抢占，避免每次连消都只掐断 0 号声道造成爆音/节奏丢失。
+      src = this.sfxPool[this.voiceCursor % this.sfxPool.length];
+      this.voiceCursor = (this.voiceCursor + 1) % this.sfxPool.length;
+    }
     if (!src) return;
     try {
       src.stop();

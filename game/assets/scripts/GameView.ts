@@ -151,6 +151,10 @@ export class GameView {
     this.engine = new Match3Engine(level, seed);
     // DDA：连续失败后的“幸运掉落”系数（1 = 不启用）；引导关/首次尝试正常为 1。
     this.engine.luckyDropFactor = app.dda.getLuckyDropFactor(level.id);
+    // 新水果解锁见面礼：第 11 关固定送 1 个杨桃 1 级果力棋子、第 20 关固定送 1 个车厘子 1 级果力棋子（在连胜奖励之前放，不被覆盖）。
+    if (!this.guideActive && level.unlockFruit && (level.id === 11 || level.id === 20)) {
+      this.grantSpecificStarterSpecial(level.unlockFruit, 1);
+    }
     // 连胜开局奖励：第 2 连胜送 1 个、3 连胜及以上送 2 个 1 级果力棋子（引导关不送，避免打乱固定教学盘）。
     if (!this.guideActive) {
       const boost = app.dda.getStartBoosters();
@@ -217,6 +221,9 @@ export class GameView {
       this.inputLocked = false;
       if (level.unlockFruit && !app.save.data.tutorialDone['unlock_' + level.id]) {
         this.showUnlockFruitModal(level.unlockFruit);
+      } else if (level.hazard && level.hazard !== 'none' && !app.save.data.tutorialDone['hazard_intro_' + level.hazard]) {
+        this.inputLocked = true;
+        this.showHazardIntroModal(level.hazard);
       }
     }
   }
@@ -309,7 +316,7 @@ export class GameView {
   private buildPaintedGameBg(): void {
     const vs = view.getVisibleSize();
     const scale = Math.max(vs.width / 1080, vs.height / 1920);
-    makeSprite(this.root, this.app.frames['bg_level_autumn'] || this.app.frames['bg_game'] || null, 0, 0, 1080 * scale, 1920 * scale, 'BgAutumnSky');
+    makeSprite(this.root, this.app.frames['bg_level_autumn'] || null, 0, 0, 1080 * scale, 1920 * scale, 'BgAutumnSky');
 
     // Falling autumn maple leaves drifting gently across screen (like classic puzzle games)
     for (let i = 0; i < 7; i++) {
@@ -775,6 +782,98 @@ export class GameView {
       this.engine.specials[cells[i].r][cells[i].c] = 'power';
     }
     this.startBoostersGranted = grant;
+  }
+
+  /** 在新水果解锁关固定放 count 个指定水果的 1 级果力棋子。 */
+  private grantSpecificStarterSpecial(fruit: FruitType, count: number): void {
+    const rng = new SeededRng((20261100 + this.level.id * 131) >>> 0);
+    const cells: Pos[] = [];
+    for (let r = 1; r < this.level.rows - 1; r++) {
+      for (let c = 1; c < this.level.cols - 1; c++) {
+        if (this.engine.grid[r][c] && this.engine.specials[r][c] === 'none' && !this.engine.frozen[r][c]) cells.push({ r, c });
+      }
+    }
+    for (let i = cells.length - 1; i > 0; i--) {
+      const j = rng.int(i + 1);
+      const t = cells[i]; cells[i] = cells[j]; cells[j] = t;
+    }
+    let placed = 0;
+    for (let i = 0; i < cells.length && placed < count; i++) {
+      const p = cells[i];
+      const prevF = this.engine.grid[p.r][p.c];
+      this.engine.grid[p.r][p.c] = fruit;
+      // Never create a pre-existing 3+ match just by placing the welcome gift.
+      if (findMatchGroups(this.engine.grid).length > 0) {
+        this.engine.grid[p.r][p.c] = prevF;
+        continue;
+      }
+      this.engine.specials[p.r][p.c] = 'power';
+      placed++;
+    }
+  }
+
+  /** 自然灾害首次登场（21/41/61/81 关）时弹出一次性的灾害说明卡，避免只看底部小字看不懂。 */
+  private showHazardIntroModal(hazard: string): void {
+    const data: Record<string, { title: string; icon: string; tint: Color; border: Color; lines: string[] }> = {
+      typhoon: {
+        title: '新灾害 · 台风来袭！', icon: 'icon_typhoon', tint: hex('#DDF2FF'), border: hex('#5BB8E8'),
+        lines: ['每隔几步刮起强台风，把一整行水果横向吹移一格！', '被风吹成的连线会免费连锁消除（助攻！）。', '对策：提前留意边缘排布，被吹乱也别慌。'],
+      },
+      rain: {
+        title: '新灾害 · 暴雨洪汛！', icon: 'water_drop', tint: hex('#DCF5FF'), border: hex('#4FB6F5'),
+        lines: ['暴雨会不断制造蓝色积水格（水滴标记）。', '在积水格上消除水果（或果力炸、锤子敲）即可排干。', '对策：优先消除积水格，完成水滴排干目标！'],
+      },
+      hail: {
+        title: '新灾害 · 冰雹寒潮！', icon: 'icon_hail', tint: hex('#E6F7FF'), border: hex('#7FD8FF'),
+        lines: ['冰雹会冻住水果，裹上冰壳的水果不能交换移动。', '交换冰壳水果会弹回（不扣步数）。', '对策：和外面 2 个同色连成 3 个或用果力炸碎解冻！'],
+      },
+      lightning: {
+        title: '新灾害 · 雷暴落雷！', icon: 'icon_lightning', tint: hex('#FFF5D6'), border: hex('#F5C53A'),
+        lines: ['带紫金光圈和闪电牌的格子是「雷击落点预警」。', '到结算步还在预警格上的水果会被劈掉且不计入目标！', '对策：看到雷警提前一步把上面的水果换走躲开！'],
+      },
+    };
+    const d = data[hazard];
+    if (!d) return;
+    const m = openModal(this.app.modalLayer, 600, 650, {
+      closeOnBackdrop: false,
+      onClosed: () => {
+        this.app.save.data.tutorialDone['hazard_intro_' + hazard] = true;
+        this.app.save.persist();
+        if (this.modalHandle === m) this.modalHandle = null;
+        if (!this.destroyed && this.engine.status === 'playing') this.inputLocked = false;
+      },
+    });
+    this.modalHandle = m;
+    const box = m.box;
+    makeSlicedSprite(box, 'skin_blue', 0, 248, 430, 66, 58, 'HzTitleSkin');
+    makeLabel(box, d.title, 0, 248, { fontSize: 29, color: hex('#FFFFFF'), outlineColor: hex('#245B7A'), outlineWidth: 4, width: 400 });
+    const card = makeNode('HzCardBg', box, 0, -26, 528, 200);
+    rr(addG(card), 0, 0, 528, 200, 26, d.tint, d.border, 3);
+    const badge = makeNode('HzBadge', box, 0, 130, 96, 96);
+    circle(addG(badge), 0, 0, 44, hex('#FFFFFF'), d.border, 4);
+    makeSprite(box, this.app.frames[d.icon] || this.app.frames['star_gold'] || null, 0, 130, 72, 72, 'HzIcon');
+    d.lines.forEach((t, i) => {
+      makeLabel(box, t, 0, 24 - i * 44, { fontSize: 20, color: hex('#3E2A18'), bold: i === 2, width: 492, wrap: true, lineHeight: 27 });
+    });
+    makeButton(box, {
+      id: 'hazard_intro_ok',
+      x: 0,
+      y: -236,
+      w: 320,
+      h: 84,
+      text: '明白啦，闯关！',
+      fontSize: 27,
+      skin: 'skin_gold',
+      bg: PAL.gold,
+      textColor: hex('#5E3B12'),
+      onClick: () => {
+        this.app.save.data.tutorialDone['hazard_intro_' + hazard] = true;
+        this.app.save.persist();
+        this.modalHandle = null;
+        m.close(true);
+        if (!this.destroyed && this.engine.status === 'playing' && !this.app.isModalOpen()) this.inputLocked = false;
+      },
+    });
   }
 
   private syncHudFromEngine(initial = false): void {
@@ -3383,6 +3482,18 @@ export class GameView {
         m.close(true);
       },
     });
+  }
+
+  /** Called by GameApp when app/tab returns from background: keep board visuals consistent with engine. */
+  onAppResumeFromBackground(): void {
+    if (this.destroyed) return;
+    if (!this.inputLocked && this.engine.status === 'playing') {
+      this.syncViewsWithEngine();
+      this.syncAllSpecialDecos();
+      this.syncAllFrozenVisuals();
+      this.redrawWaterLayer();
+      this.redrawLightningLayer();
+    }
   }
 
   placeTestSpecialKind(fruit: FruitType, kind: SpecialKind): Pos | null {
