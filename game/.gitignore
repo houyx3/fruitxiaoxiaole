@@ -1,0 +1,43 @@
+
+#///////////////////////////
+# Cocos Creator Project
+#///////////////////////////
+
+/library/
+/temp/
+/local/
+/build/
+/profiles/
+/native/engine/android/**/*/assets
+
+#//////////////////////////
+# NPM
+#//////////////////////////
+node_modules/
+
+# Local test/build temp outputs
+tools/.core-cjs/
+tools/.build_*.log
+tools/.e2e-chrome-profile/
+tools/.dashboard-project-json.bak
+tools/.qwen_key
+tools/.qwen_cache/
+tools/.qwen_out/
+tools/.vfx_preview.jpg
+
+#//////////////////////////
+# VSCode
+#//////////////////////////
+.vscode/
+
+#//////////////////////////
+# WebStorm
+#//////////////////////////
+.idea/
+
+# More local scratch dirs from art generation / calibration
+tools/__pycache__/
+tools/.qwen_out_ui4/
+tools/.qwen_out_ui5/
+tools/.ui_art_tmp/
+tools/.backup_fruits/

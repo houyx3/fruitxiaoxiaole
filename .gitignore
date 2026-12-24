@@ -1,0 +1,8 @@
+Thumbs.db
+Desktop.ini
+.DS_Store
+docs/src/__pycache__/
+game/tools/.calib-cjs/
+game/tools/.fix-tut-cjs/
+game/tools/.hz-test-cjs/
+
