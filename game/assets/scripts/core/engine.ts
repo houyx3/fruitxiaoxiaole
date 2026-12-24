@@ -249,6 +249,43 @@ export function computePowerCells(
 ): { direction: PowerDirection; cells: Pos[]; bursts?: Pos[][] } {
   const fruit = group.fruit;
 
+  // Lemon (柠檬 - 烈阳闪): 十字/全屏耀斑 (Lv1 交叉5格, Lv2 十字全行列, Lv3 3级大招：双波全屏清屏)
+  if (fruit === 'lemon') {
+    if (level === 3) {
+      const allBoard: Pos[] = [];
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) allBoard.push({ r, c });
+      }
+      return { direction: 'starburst', cells: allBoard, bursts: [allBoard.slice(), allBoard.slice()] };
+    } else if (level === 2) {
+      const list: Pos[] = [];
+      for (let c = 0; c < cols; c++) list.push({ r: core.r, c });
+      for (let r = 0; r < rows; r++) if (r !== core.r) list.push({ r, c: core.c });
+      return { direction: 'cross', cells: list };
+    } else {
+      const list: Pos[] = [];
+      for (let dr = -2; dr <= 2; dr++) {
+        const r = core.r + dr;
+        if (inBounds(rows, cols, r, core.c)) list.push({ r, c: core.c });
+      }
+      for (let dc = -2; dc <= 2; dc++) {
+        if (dc === 0) continue;
+        const c = core.c + dc;
+        if (inBounds(rows, cols, core.r, c)) list.push({ r: core.r, c });
+      }
+      return { direction: 'cross', cells: collectUnique(list) };
+    }
+  }
+
+  // Starfruit (杨桃 - 星芒极光): Lv1 4x4X, Lv2 6x6X, Lv3 3级大招：双波全屏星雨暴击
+  if (fruit === 'starfruit' && level === 3) {
+    const allBoard: Pos[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) allBoard.push({ r, c });
+    }
+    return { direction: 'x', cells: allBoard, bursts: [allBoard.slice(), allBoard.slice()] };
+  }
+
   // Cherry (车厘子): Lv1 2x2 x2 bursts, Lv2 3x3 x2 bursts, Lv3 5x5 x2 bursts (two staggered bursts!).
   if (fruit === 'cherry') {
     const n = level === 1 ? 2 : level === 2 ? 3 : 5;
@@ -263,7 +300,6 @@ export function computePowerCells(
       }
       return out;
     };
-    // Second burst offsets 1 cell diagonally toward board interior so it hits new cells too ("两颗连炸").
     const dr = core.r < (rows - 1) / 2 ? 1 : -1;
     const dc = core.c < (cols - 1) / 2 ? 1 : -1;
     const b1 = boxAt(core.r, core.c);
@@ -306,10 +342,10 @@ export function computePowerCells(
     return { direction: 'col', cells: list };
   }
 
-  // starfruit: X centered on BOARD CENTER
+  // starfruit: X centered on BOARD CENTER (Lv1 & Lv2)
   const cR = (rows - 1) / 2;
   const cC = (cols - 1) / 2;
-  const half = level === 1 ? 2 : level === 2 ? 3 : Infinity; // N/2 = 4/2 or 6/2; Infinity = full-screen X
+  const half = level === 1 ? 2 : level === 2 ? 3 : Infinity;
   const list: Pos[] = [];
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
@@ -434,6 +470,7 @@ export class Match3Engine {
   grid: Grid;
   specials: SpecialKind[][];
   frozen: boolean[][];
+  obstacles: import('./types').ObstacleType[][];
   water: number[][];
   lightningMarks: Pos[];
   movesLeft: number;
@@ -464,10 +501,28 @@ export class Match3Engine {
     this.grid = isValidShape(given) ? given.map((r) => r.slice()) : this.generateFreshGrid();
     this.specials = makeSpecialMatrix(this.rows, this.cols, 'none');
     this.frozen = makeBoolMatrix(this.rows, this.cols, false);
+    this.obstacles = Array.from({ length: this.rows }, () => Array<import('./types').ObstacleType>(this.cols).fill('none'));
+    if (level.initialObstacles) {
+      for (let r = 0; r < Math.min(this.rows, level.initialObstacles.length); r++) {
+        for (let c = 0; c < Math.min(this.cols, level.initialObstacles[r].length); c++) {
+          const obs = level.initialObstacles[r][c];
+          this.obstacles[r][c] = obs;
+          if (obs === 'rock') this.grid[r][c] = null;
+        }
+      }
+    }
     this.water = makeNumMatrix(this.rows, this.cols, 0);
     this.lightningMarks = [];
     if (findMatchGroups(this.grid).length > 0 || !this.hasValidMove()) {
       this.grid = this.generateFreshGrid();
+    }
+    if (level.initialSpecials) {
+      for (const sp of level.initialSpecials) {
+        if (sp.r >= 0 && sp.r < this.rows && sp.c >= 0 && sp.c < this.cols) {
+          this.grid[sp.r][sp.c] = sp.fruit;
+          this.specials[sp.r][sp.c] = sp.kind;
+        }
+      }
     }
     for (const g of level.goals) this.collected[g.fruit] = 0;
     this.seedInitialHazard();
@@ -532,7 +587,7 @@ export class Match3Engine {
       // 只偏向「还没收集完成的水果目标」中缺口最大的那个；没有未完成水果目标则不做偏向。
       let bestRemain = 0;
       for (const g of this.level.goals) {
-        if (g.fruit === 'water') continue;
+        if (g.fruit === 'water' || g.fruit === 'rock' || g.fruit === 'vine') continue;
         const rem = Math.max(0, g.count - (this.collected[g.fruit] || 0));
         if (rem > bestRemain) { bestRemain = rem; luckyFruit = g.fruit; }
       }
@@ -633,6 +688,7 @@ export class Match3Engine {
           if (r2 >= rows || c2 >= cols) continue;
           const f1 = grid[r][c], f2 = grid[r2][c2];
           if (!f1 || !f2) continue;
+          if (this.obstacles && (this.obstacles[r][c] !== 'none' || this.obstacles[r2][c2] !== 'none')) continue;
           if (useSpecials && (this.frozen[r][c] || this.frozen[r2][c2])) continue;
 
           const a = { r, c }, b = { r: r2, c: c2 };
@@ -891,6 +947,33 @@ export class Match3Engine {
       const multiplier = Math.min(3.0, 1 + 0.35 * cascadeIndex);
       const scoreGained = Math.round(raw * multiplier);
 
+      const clearedObstaclesList: { r: number; c: number; type: import('./types').ObstacleType }[] = [];
+      const neighborCleared = new Set<string>();
+      for (const item of cleared) {
+        neighborCleared.add(posKey(item.r, item.c));
+        if (this.obstacles[item.r][item.c] === 'vine') {
+          clearedObstaclesList.push({ r: item.r, c: item.c, type: 'vine' });
+          this.obstacles[item.r][item.c] = 'none';
+          this.collected['vine'] = (this.collected['vine'] || 0) + 1;
+        }
+      }
+      for (let r = 0; r < this.rows; r++) {
+        for (let c = 0; c < this.cols; c++) {
+          if (this.obstacles[r][c] === 'rock') {
+            const hitByPower = cleared.some((it) => it.byPower && Math.abs(it.r - r) + Math.abs(it.c - c) <= 1);
+            const hitByAdjacentMatch = [
+              { r: r - 1, c }, { r: r + 1, c }, { r, c: c - 1 }, { r, c: c + 1 }
+            ].some((nb) => neighborCleared.has(posKey(nb.r, nb.c)));
+
+            if (hitByPower || hitByAdjacentMatch) {
+              clearedObstaclesList.push({ r, c, type: 'rock' });
+              this.obstacles[r][c] = 'none';
+              this.collected['rock'] = (this.collected['rock'] || 0) + 1;
+            }
+          }
+        }
+      }
+
       for (const item of cleared) {
         this.grid[item.r][item.c] = null;
         this.specials[item.r][item.c] = 'none';
@@ -911,28 +994,46 @@ export class Match3Engine {
       const falls: FallMove[] = [];
       const spawns: SpawnItem[] = [];
       for (let c = 0; c < this.cols; c++) {
-        const items: { fromR: number; fruit: FruitType; special: SpecialKind; frozen: boolean }[] = [];
-        for (let r = this.rows - 1; r >= 0; r--) {
-          const f = this.grid[r][c];
-          if (f) items.push({ fromR: r, fruit: f, special: this.specials[r][c], frozen: this.frozen[r][c] });
-        }
-        const k = items.length;
-        for (let i = 0; i < k; i++) {
-          const toR = this.rows - 1 - i;
-          nextGrid[toR][c] = items[i].fruit;
-          nextSpecials[toR][c] = items[i].special;
-          nextFrozen[toR][c] = items[i].frozen;
-          if (items[i].fromR !== toR) {
-            falls.push({ fromR: items[i].fromR, fromC: c, toR, toC: c, fruit: items[i].fruit, special: items[i].special });
+        let r = this.rows - 1;
+        while (r >= 0) {
+          if (this.obstacles[r][c] === 'rock') {
+            nextGrid[r][c] = null;
+            nextSpecials[r][c] = 'none';
+            nextFrozen[r][c] = false;
+            r--;
+            continue;
           }
-        }
-        const emptyCount = this.rows - k;
-        for (let toR = 0; toR < emptyCount; toR++) {
-          const f = this.pickRandomFruit(c, toR, nextGrid);
-          nextGrid[toR][c] = f;
-          nextSpecials[toR][c] = 'none';
-          nextFrozen[toR][c] = false;
-          spawns.push({ r: toR, c, fruit: f, fromRow: -emptyCount + toR });
+          const botR = r;
+          while (r >= 0 && this.obstacles[r][c] !== 'rock') {
+            r--;
+          }
+          const topR = r + 1;
+          const items: { fromR: number; fruit: FruitType; special: SpecialKind; frozen: boolean }[] = [];
+          for (let row = botR; row >= topR; row--) {
+            const f = this.grid[row][c];
+            if (f !== null) {
+              items.push({ fromR: row, fruit: f, special: this.specials[row][c], frozen: this.frozen[row][c] });
+            }
+          }
+          const k = items.length;
+          for (let i = 0; i < k; i++) {
+            const toR = botR - i;
+            nextGrid[toR][c] = items[i].fruit;
+            nextSpecials[toR][c] = items[i].special;
+            nextFrozen[toR][c] = items[i].frozen;
+            if (items[i].fromR !== toR) {
+              falls.push({ fromR: items[i].fromR, fromC: c, toR, toC: c, fruit: items[i].fruit, special: items[i].special });
+            }
+          }
+          const emptyCount = (botR - topR + 1) - k;
+          for (let i = 0; i < emptyCount; i++) {
+            const toR = topR + i;
+            const f = this.pickRandomFruit(c, toR, nextGrid);
+            nextGrid[toR][c] = f;
+            nextSpecials[toR][c] = 'none';
+            nextFrozen[toR][c] = false;
+            spawns.push({ r: toR, c, fruit: f, fromRow: topR - emptyCount + i });
+          }
         }
       }
       this.grid = nextGrid;
@@ -958,6 +1059,7 @@ export class Match3Engine {
         matchedOnly: [],
         powerOnly,
         cleared,
+        clearedObstacles: clearedObstaclesList,
         spawnedSpecials: spawnList,
         collectedDelta,
         scoreGained,
@@ -1154,7 +1256,7 @@ export class Match3Engine {
     if (!inBounds(this.rows, this.cols, a.r, a.c) || !inBounds(this.rows, this.cols, b.r, b.c)) return this.finishTurnAndBuildOutcome(false, a, b, this.emptyLoop());
     if (!this.grid[a.r][a.c] || !this.grid[b.r][b.c]) return this.finishTurnAndBuildOutcome(false, a, b, this.emptyLoop());
 
-    if (this.frozen[a.r][a.c] || this.frozen[b.r][b.c]) {
+    if (this.frozen[a.r][a.c] || this.frozen[b.r][b.c] || this.obstacles[a.r][a.c] === 'rock' || this.obstacles[b.r][b.c] === 'rock' || this.obstacles[a.r][a.c] === 'vine' || this.obstacles[b.r][b.c] === 'vine') {
       return this.finishTurnAndBuildOutcome(false, a, b, this.emptyLoop(), false);
     }
     const plan = describeSpecialSwap(this.grid, this.specials, a, b);
@@ -1184,10 +1286,14 @@ export class Match3Engine {
   }
 
   shuffleBoard(): void {
+    const cells: { r: number; c: number }[] = [];
     const items: { fruit: FruitType; special: SpecialKind; frozen: boolean }[] = [];
     for (let r = 0; r < this.rows; r++) {
       for (let c = 0; c < this.cols; c++) {
-        if (this.grid[r][c]) items.push({ fruit: this.grid[r][c]!, special: this.specials[r][c], frozen: this.frozen[r][c] });
+        if (this.grid[r][c]) {
+          cells.push({ r, c });
+          items.push({ fruit: this.grid[r][c]!, special: this.specials[r][c], frozen: this.frozen[r][c] });
+        }
       }
     }
     for (let attempt = 0; attempt < 200; attempt++) {
@@ -1197,15 +1303,14 @@ export class Match3Engine {
         items[i] = items[j];
         items[j] = t;
       }
-      for (let r = 0; r < this.rows; r++) {
-        for (let c = 0; c < this.cols; c++) {
-          const it = items[r * this.cols + c];
-          this.grid[r][c] = it.fruit;
-          this.specials[r][c] = it.special;
-          this.frozen[r][c] = it.frozen;
-        }
+      for (let idx = 0; idx < cells.length; idx++) {
+        const { r, c } = cells[idx];
+        const it = items[idx];
+        this.grid[r][c] = it.fruit;
+        this.specials[r][c] = it.special;
+        this.frozen[r][c] = it.frozen;
       }
-      if (findMatchGroups(this.grid).length === 0 && this.findPlainMoveOn(this.grid)) return;
+      if (findMatchGroups(this.grid).length === 0 && this.hasValidMove()) return;
     }
   }
 }

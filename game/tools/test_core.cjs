@@ -126,7 +126,7 @@ test('Watermelon 3/4/6 square, Starfruit centered X 4x4/6x6/full, Banana rows 3/
   assert(computePowerCells(8, 8, grid, dummyGroup('watermelon'), 3, { r: 3, c: 3 }).cells.length === 36, 'wm Lv3 36');
   assert(computePowerCells(8, 8, grid, dummyGroup('starfruit'), 1, { r: 7, c: 1 }).cells.length === 8, 'sf Lv1 X=8');
   assert(computePowerCells(8, 8, grid, dummyGroup('starfruit'), 2, { r: 7, c: 1 }).cells.length === 12, 'sf Lv2 X=12');
-  assert(computePowerCells(8, 8, grid, dummyGroup('starfruit'), 3, { r: 7, c: 1 }).cells.length === 16, 'sf Lv3 full X=16');
+  assert(computePowerCells(8, 8, grid, dummyGroup('starfruit'), 3, { r: 7, c: 1 }).cells.length === 64, 'sf Lv3 full screen=64');
   assert(computePowerCells(7, 7, grid, dummyGroup('banana'), 1, { r: 3, c: 2 }).cells.length === 21, 'banana Lv1 3 rows=21');
   assert(computePowerCells(7, 7, grid, dummyGroup('banana'), 3, { r: 3, c: 2 }).cells.length === 42, 'banana Lv3 6 rows=42');
   assert(computePowerCells(7, 7, grid, dummyGroup('apple'), 1, { r: 2, c: 3 }).direction === 'col' && computePowerCells(7, 7, grid, dummyGroup('apple'), 3, { r: 2, c: 3 }).cells.length === 42, 'apple vertical 3/6 cols');
@@ -316,6 +316,7 @@ test('listMovesOn fast pre-check returns identical moves & scores as full-scan r
       for (const [dr, dc] of [[0, 1], [1, 0]]) {
         const r2 = r + dr, c2 = c + dc;
         if (r2 >= self.rows || c2 >= self.cols || !grid[r][c] || !grid[r2][c2]) continue;
+        if (self.obstacles[r][c] !== 'none' || self.obstacles[r2][c2] !== 'none') continue;
         if (self.frozen[r][c] || self.frozen[r2][c2]) continue;
         const a = { r, c }, b = { r: r2, c: c2 };
         const plan = describeSpecialSwap(grid, sp, a, b);
@@ -379,6 +380,42 @@ test('Typhoon row shift carries frozen ice marks along with their fruit (no orph
     for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) if (e.frozen[r][c]) assert(e.grid[r][c] !== null, 'every frozen cell holds a fruit (no floating ice on empty cell)');
     assert(findMatchGroups(e.grid).length === 0, 'no leftover matches after typhoon');
   }
+});
+
+test('Level configs, obstacles filtering, rock gravity invariance, and Lv3 full-screen double waves', () => {
+  const lvl6 = getLevelConfig(6);
+  assert(lvl6.rows === 6 && lvl6.cols === 6, 'Lvl 6 is 6x6');
+  assert(buildGuideSteps(6) && buildGuideSteps(6).length > 0, 'Lvl 6 guide steps non-empty');
+
+  const lvl15 = getLevelConfig(15);
+  assert(lvl15.rows === 10 && lvl15.cols === 10, 'Lvl 15 is 10x10');
+  const e15 = new Match3Engine(lvl15);
+  assert(e15.obstacles.some(row => row.some(cell => cell !== 'none')), 'Lvl 15 has initial obstacles');
+  assert(e15.obstacles.every((row, r) => row.every((obs, c) => obs !== 'rock' || e15.grid[r][c] === null)), 'Lvl 15 rock cells grid[r][c] === null');
+
+  const lvl21 = getLevelConfig(21);
+  assert(lvl21.rows === 8 && lvl21.cols === 8, 'Lvl 21 is 8x8');
+  const e21 = new Match3Engine(lvl21);
+  assert(e21.obstacles.some(row => row.some(cell => cell !== 'none')), 'Lvl 21 has initial obstacles');
+  const moves21 = e21.listMovesOn(e21.grid);
+  assert(moves21.length > 0, 'Lvl 21 has candidate moves');
+  for (const m of moves21.slice(0, 12)) {
+    const check = new Match3Engine(lvl21);
+    assert(check.trySwap(m.a, m.b).valid === true, 'Lvl 21 candidate move trySwap valid on fresh board');
+  }
+
+  const moves15 = e15.listMovesOn(e15.grid);
+  if (moves15.length > 0) {
+    e15.trySwap(moves15[0].a, moves15[0].b);
+  }
+  assert(e15.obstacles.every((row, r) => row.every((obs, c) => obs !== 'rock' || e15.grid[r][c] === null)), 'Lvl 15 rock cells null after swaps');
+  assert(findMatchGroups(e15.grid).length === 0, 'Lvl 15 no match groups after gravity');
+
+  const dummyGrid = Array.from({ length: 8 }, () => ['watermelon', 'banana', 'apple', 'starfruit', 'watermelon', 'banana', 'apple', 'starfruit']);
+  const lemon3 = computePowerCells(8, 8, dummyGrid, dummyGroup('lemon'), 3, { r: 3, c: 3 });
+  assert(lemon3.cells.length === 64 && lemon3.bursts && lemon3.bursts.length === 2, 'lemon Lv3 full screen double wave');
+  const star3 = computePowerCells(8, 8, dummyGrid, dummyGroup('starfruit'), 3, { r: 3, c: 3 });
+  assert(star3.cells.length === 64 && star3.bursts && star3.bursts.length === 2, 'starfruit Lv3 full screen double wave');
 });
 
 console.log(`\nRESULT: ${assertions} assertions passed, ${failures} failed.`);

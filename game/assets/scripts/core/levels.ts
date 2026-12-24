@@ -71,11 +71,14 @@ export function hazardChapterForLevel(id: number): HazardChapterInfo {
   };
 }
 
-const FRUIT_IDS: FruitType[] = ['watermelon', 'banana', 'apple', 'starfruit', 'cherry'];
-const CODE_TO_FRUIT: (PlayFruit | 'water')[] = ['watermelon', 'banana', 'apple', 'starfruit', 'cherry', 'water'];
+const FRUIT_IDS: FruitType[] = ['watermelon', 'banana', 'apple', 'starfruit', 'cherry', 'lemon'];
+const CODE_TO_FRUIT: (PlayFruit | 'water' | 'rock' | 'vine')[] = ['watermelon', 'banana', 'apple', 'starfruit', 'cherry', 'water', 'rock', 'vine', 'lemon'];
 
-function encodeKind(f: PlayFruit | 'water'): number {
+function encodeKind(f: PlayFruit | 'water' | 'rock' | 'vine'): number {
   if (f === 'water') return 5;
+  if (f === 'rock') return 6;
+  if (f === 'vine') return 7;
+  if (f === 'lemon') return 8;
   return FRUIT_IDS.indexOf(f);
 }
 
@@ -134,8 +137,20 @@ export function getLevelConfig(id: number): LevelConfig {
 
   const pool = fruitPoolForLevel(cid);
   const hz = hazardChapterForLevel(cid);
-  const rows = cid <= 20 ? 7 : 8;
+  let rows = 8;
+  if (cid === 6) rows = 6;
+  else if (cid % 10 === 5 && cid > 10) rows = 10;
+  else if (cid <= 20) rows = 7;
   const cols = rows;
+
+  let initialObstacles: import('./types').ObstacleType[][] | undefined = undefined;
+  if (rows === 10 || (rows === 8 && cid > 20 && cid % 3 === 0)) {
+    initialObstacles = Array.from({ length: rows }, () => Array<import('./types').ObstacleType>(cols).fill('none'));
+    initialObstacles[1][1] = 'rock'; initialObstacles[1][cols - 2] = 'rock';
+    initialObstacles[rows - 2][1] = 'rock'; initialObstacles[rows - 2][cols - 2] = 'rock';
+    initialObstacles[2][2] = 'vine'; initialObstacles[2][cols - 3] = 'vine';
+    initialObstacles[rows - 3][2] = 'vine'; initialObstacles[rows - 3][cols - 3] = 'vine';
+  }
   const gInfo = makeGoalsForLevel(cid, pool, hz);
   const base = defaultParamsForLevel(cid, pool, hz, gInfo.goals);
   const row = LEVEL_TABLE[cid - 1];
@@ -161,12 +176,19 @@ export function getLevelConfig(id: number): LevelConfig {
     goals: calibrated ? calibrated.goals : base.goals,
     star2: calibrated ? calibrated.star2 : base.star2,
     star3: calibrated ? calibrated.star3 : base.star3,
+    initialSpecials: cid === 6 ? [
+      { r: 2, c: 2, fruit: 'lemon', kind: 'power' },
+      { r: 2, c: 3, fruit: 'lemon', kind: 'power' },
+    ] : undefined,
     tip: hz.hazard === 'none'
       ? cid <= 10 ? '本关只有西瓜、香蕉、苹果，四消出棋子、3 个连线才引爆！' : hz.chapterName + ' · 收集目标水果过关！'
       : `${hzTitle}：${hz.hazardDesc}`,
     powerIntro: (() => {
       if (starFruit === 'cherry') {
         return { fruit: 'cherry' as PlayFruit, title: '车厘子双响炮', line1: '1级2×2 ｜ 2级3×3 ｜ 3级5×5（炸两次）', line2: '两颗错位连环爆，清场超猛！' };
+      }
+      if (starFruit === 'lemon') {
+        return { fruit: 'lemon' as PlayFruit, title: '柠檬烈阳闪', line1: '1级十字5格 ｜ 2级十字行列 ｜ 3级全屏耀斑清屏', line2: '两波耀斑毁天灭地，全屏消光！' };
       }
       const map = {
         watermelon: { title: '西瓜爆破', l1: '1级3×3 ｜ 2级4×4 ｜ 3级6×6' },
@@ -185,7 +207,8 @@ export function getLevelConfig(id: number): LevelConfig {
     hazardPower: hz.power,
     chapterName: hz.chapterName,
     hazardDesc: hz.hazardDesc,
-    unlockFruit: cid === 11 ? 'starfruit' : cid === 20 ? 'cherry' : undefined,
+    initialObstacles,
+    unlockFruit: cid === 6 ? 'lemon' : cid === 11 ? 'starfruit' : cid === 20 ? 'cherry' : undefined,
   };
 
   configCache.set(cid, cfg);
@@ -200,6 +223,19 @@ export function getLevelById(id: number): LevelConfig | undefined {
 export const LEVELS: LevelConfig[] = Array.from({ length: 20 }, (_, i) => getLevelConfig(i + 1));
 
 export function buildGuideSteps(levelId: number): GuideStep[] {
+  if (levelId === 6) {
+    return [
+      {
+        kind: 'dialog', mascot: 'lemon', title: '全新 6×6 模式与柠檬烈阳闪！',
+        text: '欢迎来到 6×6 精英指引关！这里解锁了【柠檬烈阳闪】与【石块/藤蔓障碍】！\n柠檬连消可发射十字冲波破除障碍！', button: '开始学习！',
+      },
+      {
+        kind: 'swap', mascot: 'lemon', text: '滑动提示位置，触发柠檬 3 级全屏大招破除障碍！',
+        a: { r: 2, c: 2 }, b: { r: 2, c: 3 }, expectFruit: 'lemon', expectSpecialTrigger: 'combo-same',
+      },
+      { kind: 'free', mascot: 'lemon', text: '太棒了！自由清理剩余障碍与目标吧！' },
+    ];
+  }
   if (levelId > 3) return [];
   const d = BOARDS_DATA[levelId];
   if (levelId === 1) {

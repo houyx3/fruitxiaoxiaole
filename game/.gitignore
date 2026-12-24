@@ -47,3 +47,5 @@ tools/_*.log
 
 tools/.asset_archive/
 tools/.bench-cjs/
+
+tools/.gemini_*

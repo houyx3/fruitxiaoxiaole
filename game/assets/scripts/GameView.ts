@@ -21,6 +21,7 @@ import {
   FruitType,
   GuideStep,
   LevelConfig,
+  ObstacleType,
   Pos,
   PowerEvent,
   SwapOutcome,
@@ -54,7 +55,7 @@ import { openGuideModal, showToast } from './ui/Modals';
 import type { GameApp } from './GameApp';
 
 interface GoalChipView {
-  fruit: FruitType | 'water';
+  fruit: FruitType | 'water' | 'rock' | 'vine';
   label: Label;
   bar?: Graphics;
   barW?: number;
@@ -80,6 +81,7 @@ export class GameView {
   private selectRing: Node;
   private hintRing: Node;
   private views: (Node | null)[][] = [];
+  private obstacleNodes: (Node | null)[][] = [];
   private nodeFruit = new Map<Node, FruitType>();
   private viewSpecialKinds = new Map<Node, SpecialKind>();
   private branchStarSprites: Sprite[] = [];
@@ -144,7 +146,7 @@ export class GameView {
     this.app = app;
     this.level = level;
     this.guideStarted = withGuide;
-    this.guideActive = withGuide && level.id <= 3;
+    this.guideActive = withGuide && level.id <= 6;
     this.guideSteps = buildGuideSteps(level.id);
     const seed = withGuide ? level.spawnSeed : attemptSeed;
     this.attemptSeed = attemptSeed;
@@ -161,8 +163,8 @@ export class GameView {
       if (boost.count > 0) this.applyStartBoosters(boost.count);
     }
 
-    this.gap = level.rows === 7 ? 5 : 4;
-    this.cellSize = level.rows === 7 ? 82 : 72;
+    this.gap = level.rows >= 10 ? 3 : level.rows === 6 ? 6 : 4;
+    this.cellSize = level.rows >= 10 ? 56 : level.rows === 6 ? 92 : level.rows === 7 ? 82 : 72;
     this.stepPx = this.cellSize + this.gap;
     this.span = level.rows * this.cellSize + (level.rows - 1) * this.gap;
     this.trayOuter = this.span + 56;
@@ -740,18 +742,57 @@ export class GameView {
     return n;
   }
 
+  private createObstacleNode(type: ObstacleType, r: number, c: number): Node {
+    const pos = this.cellLocal(r, c);
+    const parent = type === 'vine' ? this.fxBoardLayer : this.ringLayer;
+    const node = makeNode(type === 'rock' ? 'RockNode' : 'VineNode', parent, pos.x, pos.y, this.cellSize, this.cellSize);
+    if (type === 'rock') {
+      const g = addG(node);
+      rr(g, 0, 0, this.cellSize - 4, this.cellSize - 4, 10, hex('#7F8C8D'), hex('#2C3E50'), 3);
+      makeLabel(node, '石', 0, 0, { fontSize: Math.floor(this.cellSize * 0.45), color: hex('#ECF0F1'), bold: true });
+    } else if (type === 'vine') {
+      const g = addG(node);
+      rr(g, 0, 0, this.cellSize - 2, this.cellSize - 2, 12, new Color(39, 174, 96, 55), hex('#1E8449'), 6);
+      makeLabel(node, '藤', 0, 0, { fontSize: Math.floor(this.cellSize * 0.34), color: hex('#1E8449'), bold: true });
+    }
+    return node;
+  }
+
   private buildInitialFruits(): void {
     for (const n of this.nodeFruit.keys()) {
       if (n.isValid) n.destroy();
     }
     this.nodeFruit.clear();
     this.viewSpecialKinds.clear();
+    for (let r = 0; r < this.obstacleNodes.length; r++) {
+      for (let c = 0; c < (this.obstacleNodes[r]?.length || 0); c++) {
+        const n = this.obstacleNodes[r]?.[c];
+        if (n && n.isValid) n.destroy();
+      }
+    }
     this.fruitLayer.removeAllChildren();
     this.views = Array.from({ length: this.level.rows }, () => Array<Node | null>(this.level.cols).fill(null));
+    this.obstacleNodes = Array.from({ length: this.level.rows }, () => Array<Node | null>(this.level.cols).fill(null));
+
     for (let r = 0; r < this.level.rows; r++) {
       for (let c = 0; c < this.level.cols; c++) {
-        const f = this.engine.grid[r][c]!;
-        this.views[r][c] = this.createFruitNode(f, r, c);
+        const obs = this.engine.obstacles ? this.engine.obstacles[r][c] : 'none';
+        if (obs === 'rock') {
+          this.views[r][c] = null;
+          this.obstacleNodes[r][c] = this.createObstacleNode('rock', r, c);
+        } else {
+          const f = this.engine.grid[r][c]!;
+          const node = this.createFruitNode(f, r, c);
+          this.views[r][c] = node;
+          const spKind = this.engine.specials ? this.engine.specials[r][c] : null;
+          if (spKind) {
+            this.viewSpecialKinds.set(node, spKind);
+            this.applySpecialDeco(node, spKind, f);
+          }
+          if (obs === 'vine') {
+            this.obstacleNodes[r][c] = this.createObstacleNode('vine', r, c);
+          }
+        }
       }
     }
   }
@@ -1427,6 +1468,10 @@ export class GameView {
         this.playAppleThunderCleave(p, baseDelay);
         return;
       }
+      if (p.fruit === 'lemon' || p.direction === 'cross' || p.direction === 'starburst') {
+        this.playLemonSunburst(p, baseDelay);
+        return;
+      }
       if (p.fruit === 'starfruit' || p.direction === 'x') {
         this.playStarfruitCosmicCross(p, baseDelay);
         return;
@@ -1827,6 +1872,41 @@ export class GameView {
     this.spawnHeroFruitEmblem('starfruit', cp.x, cp.y, this.cellSize * 1.45);
   }
 
+  private playLemonSunburst(p: PowerEvent, baseDelay: number): void {
+    const cp = this.cellLocal(p.core.r, p.core.c);
+    const isL3 = p.level === 3 || p.direction === 'starburst';
+
+    if (isL3) {
+      // 3级大招动画特效1：背景全黑蓄力 -> 太阳耀斑冲击波 -> 极光二次全屏覆盖 (多波全屏清屏)
+      this.vfx.playDimFocus(140, 0.45);
+      this.vfx.hitStop(70);
+      this.spawnHeroFruitEmblem('lemon', 0, 0, this.span * 0.45);
+      this.spawnGlowFlash(0, 0, hex('#FFE600'), this.span * 1.5, 0.5, baseDelay);
+      this.spawnShockRingSprite(0, 0, hex('#FF8000'), 8.0, 0.6, baseDelay + 0.05);
+
+      const sweeps = p.bursts || [p.cells, p.cells];
+      sweeps.forEach((waveCells, wIdx) => {
+        const delayW = baseDelay + wIdx * 0.22;
+        for (const cell of waveCells) {
+          const lp = this.cellLocal(cell.r, cell.c);
+          const d = delayW + Math.hypot(cell.r - (this.level.rows - 1) / 2, cell.c - (this.level.cols - 1) / 2) * 0.018;
+          this.spawnGlowFlash(lp.x, lp.y, wIdx === 0 ? hex('#FFF266') : hex('#FF9900'), this.cellSize * 2.2, 0.35, d);
+          this.burstParticles(lp.x, lp.y, 4, ['#FFE536', '#FF9900', '#FFFFFF'], 50, false);
+        }
+      });
+      this.vfx.shake(16, 0.45);
+    } else {
+      this.spawnHeroFruitEmblem('lemon', cp.x, cp.y, this.cellSize * (p.level === 2 ? 2.3 : 1.8));
+      this.spawnGlowFlash(cp.x, cp.y, hex('#FFE600'), this.cellSize * (p.level === 2 ? 3.5 : 2.5), 0.35, baseDelay);
+      for (const cell of p.cells) {
+        const lp = this.cellLocal(cell.r, cell.c);
+        const dist = Math.abs(cell.r - p.core.r) + Math.abs(cell.c - p.core.c);
+        const d = baseDelay + dist * 0.03;
+        this.spawnLaserBeam(cp.x, cp.y, lp.x, lp.y, hex('#FFB800'), hex('#FFF380'), p.level === 2 ? 40 : 28, 0.45, d);
+      }
+    }
+  }
+
   private playCherryDoubleBurst(p: PowerEvent, baseDelay: number): void {
     const list = p.bursts && p.bursts.length === 2 ? p.bursts : [p.cells, p.cells];
     const ringScale = p.level === 1 ? 2.2 : p.level === 2 ? 3.0 : 4.6;
@@ -2193,9 +2273,24 @@ export class GameView {
 
   private async animateClearStep(step: CascadeStep): Promise<void> {
     const clearedLen = step.cleared.length;
-    if (clearedLen === 0) {
+    if (clearedLen === 0 && (!step.clearedObstacles || step.clearedObstacles.length === 0)) {
       await this.wait(0.08);
       return;
+    }
+
+    if (step.clearedObstacles && step.clearedObstacles.length > 0) {
+      for (const ob of step.clearedObstacles) {
+        const n = this.obstacleNodes[ob.r]?.[ob.c];
+        if (n && n.isValid) {
+          n.destroy();
+        }
+        if (this.obstacleNodes[ob.r]) {
+          this.obstacleNodes[ob.r][ob.c] = null;
+        }
+        const pos = this.cellLocal(ob.r, ob.c);
+        const colors = ob.type === 'rock' ? ['#7F8C8D', '#BDC3C7', '#2C3E50'] : ['#27AE60', '#2ECC71', '#1E8449'];
+        this.burstParticles(pos.x, pos.y, 12, colors, 60, false);
+      }
     }
 
     const delayMap = new Map<string, number>();
@@ -2269,7 +2364,7 @@ export class GameView {
           ? this.cellLocal(matchingCells[Math.min(f * 2, matchingCells.length - 1)].r, matchingCells[Math.min(f * 2, matchingCells.length - 1)].c)
           : new Vec3(0, 0, 0);
         const delay = (delayMap.get(posKeyStr(matchingCells[0] ? matchingCells[0].r : 0, matchingCells[0] ? matchingCells[0].c : 0)) || 0) + f * 0.06;
-        this.flyGoalIconToHud(goal.fruit, src, goalChip.label.node.parent!, delay + 0.06);
+        this.flyGoalIconToHud(goal.fruit as FruitType | 'water', src, goalChip.label.node.parent!, delay + 0.06);
       }
     });
 
@@ -2400,6 +2495,54 @@ export class GameView {
       }).start();
       tween(op).delay(0.2).to(0.18, { opacity: 0 }).start();
     }
+  }
+
+  private rebuildFromEngineGrid(): void {
+    for (let r = 0; r < this.obstacleNodes.length; r++) {
+      for (let c = 0; c < (this.obstacleNodes[r]?.length || 0); c++) {
+        const n = this.obstacleNodes[r]?.[c];
+        if (n && n.isValid) n.destroy();
+      }
+    }
+    this.obstacleNodes = Array.from({ length: this.level.rows }, () => Array<Node | null>(this.level.cols).fill(null));
+
+    for (let r = 0; r < this.level.rows; r++) {
+      for (let c = 0; c < this.level.cols; c++) {
+        const obs = this.engine.obstacles ? this.engine.obstacles[r][c] : 'none';
+        const f = this.engine.grid[r][c];
+
+        const oldView = this.views[r]?.[c];
+        if (oldView && oldView.isValid) {
+          this.nodeFruit.delete(oldView);
+          this.viewSpecialKinds.delete(oldView);
+          oldView.destroy();
+        }
+
+        if (obs === 'rock') {
+          this.views[r][c] = null;
+          this.obstacleNodes[r][c] = this.createObstacleNode('rock', r, c);
+        } else {
+          if (f) {
+            const node = this.createFruitNode(f, r, c);
+            this.views[r][c] = node;
+            const spKind = this.engine.specials ? this.engine.specials[r][c] : null;
+            if (spKind) {
+              this.viewSpecialKinds.set(node, spKind);
+              this.applySpecialDeco(node, spKind, f);
+            }
+          } else {
+            this.views[r][c] = null;
+          }
+          if (obs === 'vine') {
+            this.obstacleNodes[r][c] = this.createObstacleNode('vine', r, c);
+          }
+        }
+      }
+    }
+    this.syncAllSpecialDecos();
+    this.syncAllFrozenVisuals();
+    this.redrawWaterLayer();
+    this.redrawLightningLayer();
   }
 
   private spawnJuiceSplat(x: number, y: number, color: Color): void {
@@ -2571,33 +2714,6 @@ export class GameView {
     }
   }
 
-  private rebuildFromEngineGrid(): void {
-    for (const n of this.nodeFruit.keys()) {
-      if (n && n.isValid) {
-        Tween.stopAllByTarget(n);
-        n.destroy();
-      }
-    }
-    this.nodeFruit.clear();
-    this.viewSpecialKinds.clear();
-    this.fruitLayer.removeAllChildren();
-    this.views = Array.from({ length: this.level.rows }, () => Array<Node | null>(this.level.cols).fill(null));
-    for (let r = 0; r < this.level.rows; r++) {
-      for (let c = 0; c < this.level.cols; c++) {
-        const f = this.engine.grid[r][c];
-        if (f) {
-          const n = this.createFruitNode(f, r, c);
-          n.setScale(0.2, 0.2, 1);
-          tween(n).to(0.24, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
-          this.views[r][c] = n;
-        }
-      }
-    }
-    this.syncAllSpecialDecos();
-    this.syncAllFrozenVisuals();
-    this.redrawWaterLayer();
-    this.redrawLightningLayer();
-  }
 
   // ---------------------------------------------------------------------------
   // Hints
@@ -3445,22 +3561,50 @@ export class GameView {
   }
 
   private showUnlockFruitModal(fruit: FruitType): void {
-    const isStar = fruit === 'starfruit';
     const m = openModal(this.app.modalLayer, 610, 740, { closeOnBackdrop: false });
     const box = m.box;
+    this.modalHandle = m;
+
     makeSlicedSprite(box, 'skin_gold', 0, 284, 420, 68, 58, 'UnlockTitleSkin');
     makeLabel(box, '新水果解锁！', 0, 284, { fontSize: 30, color: hex('#5E3B12'), width: 390 });
 
-    circle(addG(box), 0, 128, 86, hex('#FFFFFF'), isStar ? hex('#A9C83B') : hex('#C91E3B'), 5);
+    let metaName = '车厘子';
+    let powerTitle = '「车厘子双响炮」';
+    let titleColor = hex('#A31832');
+    let borderColor = hex('#C91E3B');
+    let lines = [
+      '特殊本领：两颗车厘子错位连炸两次！',
+      '1 级：2×2 炸两次  ｜  2 级：3×3 炸两次',
+      '3 级：5×5 炸两次（双倍清场超爽）',
+    ];
+
+    if (fruit === 'lemon') {
+      metaName = '柠檬';
+      powerTitle = '「柠檬烈阳闪」';
+      borderColor = hex('#F1C40F');
+      titleColor = hex('#D35400');
+      lines = [
+        '特殊本领：释放金光射线扫平同行同列！',
+        '1 级：1级十字5格  ｜  2 级：贯穿全行全列',
+        '3 级：双波全屏清屏（终极清场）',
+      ];
+    } else if (fruit === 'starfruit') {
+      metaName = '杨桃';
+      powerTitle = '「杨桃星芒」';
+      borderColor = hex('#A9C83B');
+      titleColor = hex('#6F8D1C');
+      lines = [
+        '特殊本领：X 星芒永远以棋盘正中心为交点绽放！',
+        '1 级：4×4 的 X  ｜  2 级：6×6 的 X',
+        '3 级：全屏大 X（贯穿整个棋盘）',
+      ];
+    }
+
+    circle(addG(box), 0, 128, 86, hex('#FFFFFF'), borderColor, 5);
     makeSprite(box, this.app.frames[fruit] || null, 0, 132, 152, 152, 'UnlockFruitImg');
 
-    const metaName = isStar ? '杨桃' : '车厘子';
-    const powerTitle = isStar ? '「杨桃星芒」' : '「车厘子双响炮」';
-    makeLabel(box, metaName + ' · ' + powerTitle, 0, 20, { fontSize: 28, color: isStar ? hex('#6F8D1C') : hex('#A31832'), width: 540 });
+    makeLabel(box, metaName + ' · ' + powerTitle, 0, 20, { fontSize: 28, color: titleColor, width: 540 });
 
-    const lines = isStar
-      ? ['特殊本领：X 星芒永远以棋盘正中心为交点绽放！', '1 级：4×4 的 X  ｜  2 级：6×6 的 X', '3 级：全屏大 X（贯穿整个棋盘）']
-      : ['特殊本领：两颗车厘子错位连炸两次！', '1 级：2×2 炸两次  ｜  2 级：3×3 炸两次', '3 级：5×5 炸两次（双倍清场超爽）'];
     lines.forEach((t, i) => {
       makeLabel(box, t, 0, -40 - i * 42, { fontSize: 20, color: hex('#4E3520'), bold: i > 0, width: 550 });
     });
@@ -3479,7 +3623,9 @@ export class GameView {
       onClick: () => {
         this.app.save.data.tutorialDone['unlock_' + this.level.id] = true;
         this.app.save.persist();
+        this.modalHandle = null;
         m.close(true);
+        if (this.guideActive && this.engine.status === 'playing') this.showCurrentGuideStep();
       },
     });
   }
@@ -3578,6 +3724,7 @@ export class GameView {
       modalOpen: this.app.isModalOpen(),
       goals: this.engine.goalProgress(),
       grid: this.engine.grid.map((row) => row.map((f) => f)),
+      obstacles: this.engine.obstacles.map((row) => row.slice()),
       specials: specialsList,
       lastPowers: this.lastMovePowers.map((p) => ({ fruit: p.fruit, level: p.level, direction: p.direction, combo: p.combo || null, source: p.source || 'match', cellsCount: p.cells.length, burstsCount: p.bursts ? p.bursts.length : 0, burst0Size: p.bursts ? p.bursts[0].length : 0, burst1Size: p.bursts ? p.bursts[1].length : 0 })),
       noMatchesLeft: findMatchGroups(this.engine.grid).length === 0,

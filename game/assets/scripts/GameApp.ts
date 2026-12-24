@@ -193,7 +193,7 @@ export class GameApp extends Component {
 
   startLevel(levelId: number, withGuide: boolean): void {
     const id = Math.max(1, Math.min(500, levelId));
-    const effGuide = withGuide && id <= 3; // fixed tutorial boards only exist for levels 1-3
+    const effGuide = withGuide && id <= 6; // fixed tutorial boards only exist for levels 1-3 & 6
     this.clearScreenChildren();
     this.attemptCounter += 1;
     const level = getLevelConfig(id);
@@ -334,7 +334,7 @@ export class GameApp extends Component {
       },
       levelsCount: 500,
       startLevelById(id: number): void {
-        self.startLevel(id, id <= 3);
+        self.startLevel(id, id <= 6);
       },
       simulateResume(): void {
         self.onGameShow();

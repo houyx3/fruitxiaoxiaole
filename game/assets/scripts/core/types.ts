@@ -1,6 +1,6 @@
 export type FruitType = 'watermelon' | 'banana' | 'apple' | 'starfruit' | 'lemon' | 'cherry';
 
-export type PlayFruit = 'watermelon' | 'banana' | 'apple' | 'starfruit' | 'cherry';
+export type PlayFruit = 'watermelon' | 'banana' | 'apple' | 'starfruit' | 'cherry' | 'lemon';
 
 /** 'power' = Lv1, 'ultra' = Lv2, 'mega' = Lv3 (spawned by pure straight line of 5+). */
 export type SpecialKind = 'none' | 'power' | 'ultra' | 'mega';
@@ -20,8 +20,10 @@ export function samePos(a: Pos, b: Pos): boolean {
 
 export type HazardType = 'none' | 'typhoon' | 'rain' | 'hail' | 'lightning';
 
+export type ObstacleType = 'none' | 'rock' | 'vine';
+
 export interface GoalDef {
-  fruit: PlayFruit | 'water'; // 'water' = drain flood water tiles goal
+  fruit: PlayFruit | 'water' | 'rock' | 'vine'; // 'rock' & 'vine' obstacle break goals
   count: number;
 }
 
@@ -52,6 +54,7 @@ export interface LevelConfig {
     line2: string;
   };
   initialGrid: FruitType[][];
+  initialObstacles?: ObstacleType[][];
   spawnSeed: number;
   goalSpawnBoost: number;
   hazard?: HazardType;
@@ -60,6 +63,7 @@ export interface LevelConfig {
   chapterName?: string;
   hazardDesc?: string;
   unlockFruit?: PlayFruit;
+  initialSpecials?: { r: number; c: number; fruit: FruitType; kind: SpecialKind }[];
 }
 
 export interface MatchGroup {
@@ -119,6 +123,7 @@ export interface CascadeStep {
   matchedOnly: Pos[];
   powerOnly: Pos[];
   cleared: { r: number; c: number; fruit: FruitType; byPower: boolean }[];
+  clearedObstacles?: { r: number; c: number; type: ObstacleType }[];
   /** New special tiles formed and left on board in this step (positions before gravity). */
   spawnedSpecials: SpawnedSpecial[];
   collectedDelta: Partial<Record<FruitType, number>>;
@@ -189,7 +194,7 @@ export const COMBO_NAMES: Record<FruitType, string> = {
 };
 
 export interface GoalProgressItem {
-  fruit: PlayFruit | 'water';
+  fruit: PlayFruit | 'water' | 'rock' | 'vine';
   current: number;
   target: number;
   remaining: number;

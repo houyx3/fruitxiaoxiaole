@@ -177,7 +177,7 @@ function powerAreaApprox(rows, cols, r, c, fruit, kind, dir) {
   return out;
 }
 
-function bestSwapOnGrid(grid, goals, specials = []) {
+function bestSwapOnGrid(grid, goals, specials = [], obstacles = []) {
   const rows = grid.length, cols = grid[0].length;
   const need = {};
   for (const g of goals) need[g.fruit] = Math.max(0, g.remaining);
@@ -190,6 +190,7 @@ function bestSwapOnGrid(grid, goals, specials = []) {
       for (const [dr, dc] of [[0, 1], [1, 0]]) {
         const r2 = r + dr, c2 = c + dc;
         if (r2 >= rows || c2 >= cols || !grid[r][c] || !grid[r2][c2]) continue;
+        if ((obstacles[r]?.[c] || 'none') !== 'none' || (obstacles[r2]?.[c2] || 'none') !== 'none') continue;
         const a = { r, c }, b = { r: r2, c: c2 };
         const ka = r + ',' + c, kb = r2 + ',' + c2;
         const sa = specMap.get(ka), sb = specMap.get(kb);
@@ -502,7 +503,7 @@ async function main() {
           await sleep(300);
           continue;
         }
-        const { best } = bestSwapOnGrid(s.grid, s.goals, s.specials || []);
+        const { best } = bestSwapOnGrid(s.grid, s.goals, s.specials || [], s.obstacles || []);
         if (!best) { await sleep(500); continue; }
         const prevMoves = s.movesLeft;
         await doSwap(best.a, best.b, Math.random() < 0.5 ? 'swipe' : 'tap');
@@ -668,7 +669,7 @@ async function main() {
         const s = await getState();
         if (stopWhen && stopWhen(s)) return s;
         if (s.status !== 'playing') return s;
-        const { best } = bestSwapOnGrid(s.grid, s.goals, s.specials || []);
+        const { best } = bestSwapOnGrid(s.grid, s.goals, s.specials || [], s.obstacles || []);
         if (!best) { await sleep(400); continue; }
         const prev = s.movesLeft;
         await doSwap(best.a, best.b, 'swipe');
