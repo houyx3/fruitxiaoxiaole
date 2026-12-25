@@ -2,8 +2,12 @@
  * 动态难度补偿（DDA）+ 连胜奖励（来自 Gemini 商用优化方案）。
  *
  * 纯逻辑模块：不依赖 Cocos 运行时，便于单元测试；底层用 localStorage 持久化。
- * - 连续失败：小幅提高「最多颜色」的补位权重，帮助凑 4 连 / 5 连（不会修改首通通关后的正常关卡曲线）。
- * - 连胜：第 2 连胜开局送 1 个 1 级果力棋子，3 连胜及以上送 2 个。
+ * - 连续失败：小幅提高「未完成目标水果」的补位权重，帮助凑 4 连 / 5 连。
+ * - 连胜阶梯奖励：
+ *   - 2 连胜：开局送 1 个 Lv1 果力棋子
+ *   - 3 连胜：开局送 1 个 Lv2 果力棋子
+ *   - 4 连胜：开局送 1 个 Lv2 + 1 个 Lv1 果力棋子
+ *   - 5+ 连胜：开局送 1 个 Lv3 + 1 个 Lv1 果力棋子
  * - 失败且只差最后一点目标时，允许一次免费 +5 步续命（由 GameView 的失败弹窗接入）。
  */
 export interface PlayerProgressState {
@@ -15,6 +19,14 @@ export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem?(key: string): void;
+}
+
+export type StarterBoosterTier = 'power' | 'ultra' | 'mega';
+
+export interface StartBoosterReward {
+  count: number;
+  tiers: StarterBoosterTier[];
+  label: string;
 }
 
 export class DdaAndStreakManager {
@@ -76,17 +88,19 @@ export class DdaAndStreakManager {
     this.save();
   }
 
-  /** 获取当前连胜开局奖励：送 0 / 1 / 2 个初始特效 */
-  public getStartBoosters(): { count: number; label: string } {
+  /** 获取当前连胜开局奖励：阶梯升级送 Lv1 / Lv2 / Lv3 果力棋子 */
+  public getStartBoosters(): StartBoosterReward {
     const s = this.state.winStreak;
-    if (s >= 3) return { count: 2, label: '连胜3关 · 开局送2个果力棋子' };
-    if (s === 2) return { count: 1, label: '连胜2关 · 开局送1个果力棋子' };
-    return { count: 0, label: '' };
+    if (s >= 5) return { count: 2, tiers: ['mega', 'power'], label: `连胜${s}关 · 开局送 Lv3+Lv1 果力棋子` };
+    if (s === 4) return { count: 2, tiers: ['ultra', 'power'], label: '连胜4关 · 开局送 Lv2+Lv1 果力棋子' };
+    if (s === 3) return { count: 1, tiers: ['ultra'], label: '连胜3关 · 开局送 1 个 Lv2 果力棋子' };
+    if (s === 2) return { count: 1, tiers: ['power'], label: '连胜2关 · 开局送 1 个 Lv1 果力棋子' };
+    return { count: 0, tiers: [], label: '' };
   }
 
   /**
    * 获取动态难度补偿系数（用于补位掉落权重，且引擎只对未完成的水果目标颜色加权）
-   * 安全收敛（Gemini 评审建议）：1–20 关（新手与水果解锁期）返回 1.0 不启用；上限收敛到 1.15。
+   * 安全收敛：1–20 关（新手与水果解锁期）返回 1.0 不启用；上限收敛到 1.15。
    */
   public getLuckyDropFactor(levelId: number): number {
     if (levelId <= 20) return 1.0;

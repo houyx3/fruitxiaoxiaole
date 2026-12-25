@@ -1,4 +1,4 @@
-import { Color, EventTouch, Label, Node, Sprite, Tween, UIOpacity, Vec3, tween, view } from 'cc';
+import { Color, EventTouch, JsonAsset, Label, Node, Sprite, Tween, UIOpacity, Vec3, resources, tween, view } from 'cc';
 import { FRUIT_META, PAL, hex } from './ui/Theme';
 import {
   ButtonRegistry,
@@ -14,8 +14,9 @@ import {
 } from './ui/UI';
 import { openCodexModal, openGuideModal, openLevelPrepModal, showToast } from './ui/Modals';
 import type { FruitType } from './core/types';
-import { getLevelConfig } from './core/levels';
+import { MAX_LEVEL, getLevelConfig } from './core/levels';
 import { openLevelMapModal } from './ui/Modals';
+import { HomeChapterShowcasePanel, ShowcaseLevelEntry } from './ui/HomeChapterShowcasePanel';
 import type { GameApp } from './GameApp';
 
 const PATH_POS = [
@@ -26,12 +27,13 @@ const PATH_POS = [
   { x: 256, y: -126 },
 ];
 
-const LEVEL_SHORT_NAMES = ['第一口甜', '弯弯月牙', '星芒初现'];
 
 export class HomeView {
   readonly root: Node;
   private app: GameApp;
   private introRoot: Node | null = null;
+  private showcaseEntries: ShowcaseLevelEntry[] | null = null;
+  private loadingShowcase = false;
 
   constructor(app: GameApp) {
     this.app = app;
@@ -83,7 +85,7 @@ export class HomeView {
     const starsNode = makeNode('StarsPill', this.root, -230, 576, 212, 62);
     makeSlicedSprite(starsNode, 'panel_cream', 0, 0, 212, 60, 46);
     makeSprite(starsNode, this.app.frames['star_gold'] || null, -68, 0, 42);
-    makeLabel(starsNode, `${this.app.save.totalStars()} / 9`, 18, 0, { fontSize: 25, color: hex('#5C3B22'), width: 120 });
+    makeLabel(starsNode, `${this.app.save.totalStars()} / ${MAX_LEVEL * 3}`, 18, 0, { fontSize: 24, color: hex('#5C3B22'), width: 136 });
 
     makeRoundIconButton(this.root, this.app.save.data.soundOn ? 'btn_sound_on' : 'btn_sound_off', 288, 576, 72, 'home_sound', () => {
       this.app.sound.toggle();
@@ -96,10 +98,63 @@ export class HomeView {
       showToast(this.app, st ? '音效已开启' : '音效已静音');
     });
 
+    makeButton(this.root, {
+      id: 'home_showcase',
+      x: 20,
+      y: 576,
+      w: 204,
+      h: 58,
+      text: '34 篇试玩',
+      fontSize: 21,
+      skin: 'skin_blue',
+      textColor: PAL.white,
+      onClick: () => this.openShowcasePanel(),
+    });
+
     // Extra round help icon button for quick rules
     makeRoundIconButton(this.root, 'btn_help', 200, 576, 66, 'home_help_top', () => {
       openGuideModal(this.app);
     });
+  }
+
+  private openShowcasePanel(): void {
+    const existing = this.root.getChildByName('ChapterShowcaseOverlay');
+    if (existing && existing.isValid) {
+      existing.active = true;
+      return;
+    }
+    if (this.showcaseEntries) {
+      this.mountShowcasePanel(this.showcaseEntries);
+      return;
+    }
+    if (this.loadingShowcase) return;
+    this.loadingShowcase = true;
+    showToast(this.app, '正在加载试玩关卡…');
+    resources.load('data/levelShowcase1000', JsonAsset, (err, asset) => {
+      this.loadingShowcase = false;
+      if (!this.root.isValid) return;
+      if (err || !asset || !Array.isArray(asset.json)) {
+        showToast(this.app, '试玩关卡加载失败，请稍后重试');
+        return;
+      }
+      this.showcaseEntries = asset.json as unknown as ShowcaseLevelEntry[];
+      this.mountShowcasePanel(this.showcaseEntries);
+    });
+  }
+
+  private mountShowcasePanel(entries: ShowcaseLevelEntry[]): void {
+    const panelNode = makeNode('ChapterShowcaseOverlay', this.root, 0, 0, 720, 1280);
+    const panel = panelNode.addComponent(HomeChapterShowcasePanel);
+    panel.setup(
+      entries,
+      (entry) => {
+        this.app.startShowcaseLevel(entry);
+      },
+      () => {
+        panel.hide();
+      }
+    );
+    panel.show();
   }
 
   private buildLogo(): void {

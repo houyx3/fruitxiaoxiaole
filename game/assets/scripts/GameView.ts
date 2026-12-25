@@ -6,6 +6,7 @@ import {
   Mask,
   Node,
   Sprite,
+  SpriteFrame,
   Tween,
   view,
   UIOpacity,
@@ -52,6 +53,13 @@ import {
 } from './ui/UI';
 import { TutorialOverlay } from './ui/TutorialOverlay';
 import { openGuideModal, showToast } from './ui/Modals';
+import {
+  GridCoord,
+  SpecialCellInfo,
+  SpecialTier,
+  VictoryBonusController,
+  VictoryBonusHost,
+} from './core/VictoryBonusController';
 import type { GameApp } from './GameApp';
 
 interface GoalChipView {
@@ -95,8 +103,12 @@ export class GameView {
   private waterG: Graphics | null = null;
   private lightningG: Graphics | null = null;
   private lightningLayerNode: Node | null = null;
+  private lightningOpacity: UIOpacity | null = null;
   private iceTimer = 0;
   private vfx!: VfxManager;
+  private fxPools = new Map<string, Node[]>();
+  private fxCache = new WeakMap<Node, { sp: Sprite; op: UIOpacity; ut: UITransform }>();
+  private pendingSwap: { a: Pos; b: Pos } | null = null;
   private startBoostersGranted = 0;
   private revivedOnce = false;
   private readonly attemptSeed: number;
@@ -128,6 +140,16 @@ export class GameView {
   private touchDownLoc = new Vec2();
   private swiped = false;
   private idleTimer = 0;
+  private ambientPulseTimer = 0;
+  private lv3HintShown = false;
+  private readonly JUICE_CHARGE_MAX = 18;
+  private juiceCharge = 0;
+  private juiceReady = false;
+  private juiceReadyNotified = false;
+  private juiceTankNode: Node | null = null;
+  private juiceFillG: Graphics | null = null;
+  private juiceLabel: Label | null = null;
+  private streakBadgeNode: Node | null = null;
   private hintActive = false;
   private timers: TimerItem[] = [];
   private destroyed = false;
@@ -141,12 +163,16 @@ export class GameView {
   private lastT2Move = -10;
   private runningCollected: Record<string, number> = {};
   private runningScore = 0;
+  private victoryBonus = new VictoryBonusController();
+  private bonusSpeedMultiplier = 1.0;
 
   constructor(app: GameApp, level: LevelConfig, withGuide: boolean, attemptSeed: number) {
     this.app = app;
     this.level = level;
+    this.victoryBonus.resetForNewLevel();
+    this.bonusSpeedMultiplier = 1.0;
     this.guideStarted = withGuide;
-    this.guideActive = withGuide && level.id <= 6;
+    this.guideActive = withGuide && level.id <= 3;
     this.guideSteps = buildGuideSteps(level.id);
     const seed = withGuide ? level.spawnSeed : attemptSeed;
     this.attemptSeed = attemptSeed;
@@ -192,6 +218,7 @@ export class GameView {
     const lLight = makeNode('LightningWarnLayer', this.ringLayer, 0, 0, this.span, this.span);
     this.lightningG = addG(lLight);
     this.lightningLayerNode = lLight;
+    this.lightningOpacity = lLight.getComponent(UIOpacity) || lLight.addComponent(UIOpacity);
     this.selectRing = makeNode('SelectRing', this.ringLayer, 0, 0, this.span, this.span);
     this.hintRing = makeNode('HintRing', this.ringLayer, 0, 0, this.span, this.span);
 
@@ -212,7 +239,13 @@ export class GameView {
     this.resetRunningCounters();
     this.syncHudFromEngine(true);
     if (this.startBoostersGranted > 0) {
-      showToast(this.app, '连胜奖励：开局送 ' + this.startBoostersGranted + ' 个果力棋子！');
+      if (this.streakBadgeNode && this.streakBadgeNode.isValid) {
+        tween(this.streakBadgeNode)
+          .to(0.16, { scale: new Vec3(1.18, 1.18, 1) }, { easing: 'quadOut' })
+          .to(0.22, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' })
+          .start();
+      }
+      showToast(this.app, '🔥 连胜奖励：开局已送 ' + this.startBoostersGranted + ' 个果力棋子！');
     }
 
     if (this.guideActive) {
@@ -221,12 +254,20 @@ export class GameView {
       this.tutorial.hideAll();
       this.guideKind = 'none';
       this.inputLocked = false;
-      if (level.unlockFruit && !app.save.data.tutorialDone['unlock_' + level.id]) {
+      if (level.isGuideLevel && level.guideText) {
+        this.showBannerPill(`新困难：${level.newHazardLabel || ''} · ${level.guideText}`, PAL.gold, hex('#C9821B'), 'skin_blue');
+      } else if (level.unlockFruit && !app.save.data.tutorialDone['unlock_' + level.id]) {
         this.showUnlockFruitModal(level.unlockFruit);
       } else if (level.hazard && level.hazard !== 'none' && !app.save.data.tutorialDone['hazard_intro_' + level.hazard]) {
         this.inputLocked = true;
         this.showHazardIntroModal(level.hazard);
       }
+      // 开局入场纯视觉特效快闪演示（Lv1 / Lv2 / Lv3）
+      void this.wait(0.22).then(() => {
+        if (!this.destroyed && !this.app.isModalOpen()) {
+          this.victoryBonus.playIntroSpecialShowcase(this.buildVictoryBonusHost());
+        }
+      });
     }
   }
 
@@ -244,36 +285,51 @@ export class GameView {
     if (this.tutorial.root.isValid) this.tutorial.root.destroy();
     ButtonRegistry.delete('game_pause');
     ButtonRegistry.delete('game_hint');
+    ButtonRegistry.delete('game_transform_mega');
     ButtonRegistry.delete('game_help_bubble');
     ButtonRegistry.delete('win_badge');
     ButtonRegistry.delete('t3_close');
+    this.fxPools.forEach((pool) => {
+      for (const n of pool) {
+        if (n.isValid) {
+          Tween.stopAllByTarget(n);
+          n.destroy();
+        }
+      }
+    });
+    this.fxPools.clear();
     if (this.root.isValid) this.root.destroy();
   }
 
   update(dt: number): void {
     if (this.destroyed) return;
     // Hit-stop（顿帧）会短暂把 __vfxTimeScale 调到 0.1，让暂停安全计时器慢下来一点点。
-    let waitDt = dt;
+    // 达标自动加速结算期间按 bonusSpeedMultiplier（2.6x）加速计时器。
+    let waitDt = dt * (this.bonusSpeedMultiplier > 1 ? this.bonusSpeedMultiplier : 1);
     try {
       const ts = (globalThis as any).__vfxTimeScale;
-      if (typeof ts === 'number' && ts > 0) waitDt = dt * Math.min(1, ts);
+      if (typeof ts === 'number' && ts > 0) waitDt = waitDt * Math.min(1, ts);
     } catch (_e) { /* ignore */ }
     // Timers (pause-aware: GameApp only calls update when not paused)
     if (this.timers.length > 0) {
+      const due: TimerItem[] = [];
       const keep: TimerItem[] = [];
       for (const t of this.timers) {
         t.left -= waitDt;
-        if (t.left <= 0) t.resolve();
+        if (t.left <= 0) due.push(t);
         else keep.push(t);
       }
       this.timers = keep;
+      for (const t of due) t.resolve();
     }
 
     // Lightning warning pulse
     if (this.lightningLayerNode && this.lightningLayerNode.isValid) {
       this.iceTimer += dt;
-      let op = this.lightningLayerNode.getComponent(UIOpacity) || this.lightningLayerNode.addComponent(UIOpacity);
-      op.opacity = Math.round(205 + Math.sin(this.iceTimer * 8) * 45);
+      if (!this.lightningOpacity || !this.lightningOpacity.isValid) {
+        this.lightningOpacity = this.lightningLayerNode.getComponent(UIOpacity) || this.lightningLayerNode.addComponent(UIOpacity);
+      }
+      this.lightningOpacity.opacity = Math.round(205 + Math.sin(this.iceTimer * 8) * 45);
     }
 
     // Idle auto-hint in free play
@@ -288,8 +344,15 @@ export class GameView {
         this.idleTimer = 0;
         this.showHintPulse();
       }
+      // 低成本待机微动：每隔约 3.2 秒让 1 颗水果（优先特效水果）轻弹呼吸
+      this.ambientPulseTimer += dt;
+      if (this.ambientPulseTimer >= 3.2) {
+        this.ambientPulseTimer = 0;
+        this.triggerAmbientFruitPulse();
+      }
     } else {
       this.idleTimer = 0;
+      this.ambientPulseTimer = 0;
     }
 
     // Pulsing hint ring visibility
@@ -460,6 +523,154 @@ export class GameView {
           .to(0.9, { position: new Vec3(0, 15, 0), angle: 4 }, { easing: 'sineInOut' })
       )
       .start();
+
+    // P1-3: 果力充能罐（位于枝条进度与云朵吉祥物之间，100% 透明充能，满格后点击智能破冰或灌注 Lv1 特效）
+    this.buildJuiceTankHud(hud, 22, 430);
+
+    // P2-5: 连胜降临 3 档进度条（对接现有 DdaAndStreakManager）
+    this.buildWinStreakBadge(hud, 282, 432);
+  }
+
+  private buildJuiceTankHud(parent: Node, x: number, y: number): void {
+    const tank = makeNode('JuiceChargeTank', parent, x, y, 126, 54);
+    this.juiceTankNode = tank;
+    const bgG = addG(tank);
+    rr(bgG, -63, -24, 126, 48, 20, hex('#4A2810', 220), hex('#FFD27A', 220), 2.5);
+    const fillNode = makeNode('JuiceFill', tank, 0, 0, 120, 42);
+    this.juiceFillG = addG(fillNode);
+    this.juiceLabel = makeLabel(tank, '充能 0/' + this.JUICE_CHARGE_MAX, 0, 0, {
+      fontSize: 15, color: hex('#FFF7DF'), outlineColor: hex('#3A1E08'), outlineWidth: 3, width: 118,
+    });
+    this.redrawJuiceTank();
+
+    tank.on(Node.EventType.TOUCH_END, (e: EventTouch) => {
+      e.propagationStopped = true;
+      this.onTapJuiceTank();
+    });
+  }
+
+  private redrawJuiceTank(): void {
+    if (!this.juiceFillG || !this.juiceLabel || !this.juiceTankNode || !this.juiceTankNode.isValid) return;
+    const ratio = Math.max(0, Math.min(1, this.juiceCharge / this.JUICE_CHARGE_MAX));
+    this.juiceFillG.clear();
+    if (ratio > 0) {
+      const w = Math.max(12, Math.round(116 * ratio));
+      const fillColor = this.juiceReady ? hex('#FF9F1C', 245) : hex('#FFC94A', 220);
+      rr(this.juiceFillG, -58, -19, w, 38, 15, fillColor);
+      rr(this.juiceFillG, -54, 4, Math.max(8, w - 8), 9, 5, hex('#FFF8DC', 140));
+    }
+    this.juiceLabel.string = this.juiceReady ? '果力满! 点击' : `充能 ${this.juiceCharge}/${this.JUICE_CHARGE_MAX}`;
+    this.juiceLabel.color = this.juiceReady ? hex('#FFFFFF') : hex('#FFF7DF');
+  }
+
+  private addJuiceCharge(amount: number): void {
+    if (amount <= 0 || this.engine.status !== 'playing') return;
+    this.juiceCharge = Math.min(this.JUICE_CHARGE_MAX, this.juiceCharge + amount);
+    const wasReady = this.juiceReady;
+    if (this.juiceCharge >= this.JUICE_CHARGE_MAX) {
+      this.juiceReady = true;
+      if (!wasReady && !this.juiceReadyNotified) {
+        this.juiceReadyNotified = true;
+        showToast(this.app, '⚡ 果力充能满格！点击顶部充能罐智能破局');
+      }
+      if (this.juiceTankNode && this.juiceTankNode.isValid) {
+        Tween.stopAllByTarget(this.juiceTankNode);
+        tween(this.juiceTankNode)
+          .repeatForever(
+            tween<Node>()
+              .to(0.45, { scale: new Vec3(1.07, 1.07, 1) }, { easing: 'sineInOut' })
+              .to(0.45, { scale: new Vec3(1, 1, 1) }, { easing: 'sineInOut' })
+          )
+          .start();
+      }
+    }
+    this.redrawJuiceTank();
+  }
+
+  private onTapJuiceTank(): void {
+    if (this.destroyed || this.inputLocked || this.engine.status !== 'playing' || this.isGuideRestricting()) return;
+    if (!this.juiceReady) {
+      showToast(this.app, `再消除 ${this.JUICE_CHARGE_MAX - this.juiceCharge} 颗水果即可充满果力罐`);
+      return;
+    }
+    let frozenTarget: Pos | null = null;
+    const goalCandidates: Pos[] = [];
+    const normalCandidates: Pos[] = [];
+    const goalNeeded = new Set(
+      this.level.goals
+        .filter((g) => (this.engine.collected[g.fruit] || 0) < g.count)
+        .map((g) => g.fruit)
+    );
+    for (let r = 0; r < this.engine.rows; r++) {
+      for (let c = 0; c < this.engine.cols; c++) {
+        if (this.engine.obstacles[r]?.[c] !== 'none') continue;
+        if (!this.engine.grid[r]?.[c]) continue;
+        if (this.engine.frozen[r]?.[c] && !frozenTarget) {
+          frozenTarget = { r, c };
+        }
+        if (this.engine.specials[r]?.[c] === 'none' && !this.engine.frozen[r]?.[c]) {
+          if (goalNeeded.has(this.engine.grid[r][c]!)) goalCandidates.push({ r, c });
+          else normalCandidates.push({ r, c });
+        }
+      }
+    }
+
+    const pickTarget = frozenTarget
+      || (goalCandidates.length > 0 ? goalCandidates[Math.floor(Math.random() * goalCandidates.length)] : null)
+      || (normalCandidates.length > 0 ? normalCandidates[Math.floor(Math.random() * normalCandidates.length)] : null);
+    if (!pickTarget) {
+      showToast(this.app, '当前盘面暂无可灌注目标');
+      return;
+    }
+
+    this.juiceCharge = 0;
+    this.juiceReady = false;
+    this.juiceReadyNotified = false;
+    if (this.juiceTankNode && this.juiceTankNode.isValid) {
+      Tween.stopAllByTarget(this.juiceTankNode);
+      this.juiceTankNode.setScale(1, 1, 1);
+    }
+    this.redrawJuiceTank();
+
+    const lp = this.cellLocal(pickTarget.r, pickTarget.c);
+    this.app.sound.play('star', 0.95);
+    this.spawnShockRingSprite(lp.x, lp.y, hex('#FFB703'), 2.5, 0.42, 0);
+    this.burstParticles(lp.x, lp.y, 12, ['#FFD166', '#FFF3B0', '#FFFFFF'], this.cellSize * 1.6, true);
+
+    if (frozenTarget) {
+      this.engine.frozen[pickTarget.r][pickTarget.c] = false;
+      this.syncAllFrozenVisuals();
+      this.spawnBouncyScore('智能破冰!', lp.x, lp.y + this.cellSize * 0.6, true);
+      showToast(this.app, '果力充能罐：已为你自动解除 1 处冰雹！');
+    } else {
+      const fruit = this.engine.grid[pickTarget.r][pickTarget.c]!;
+      this.engine.specials[pickTarget.r][pickTarget.c] = 'power';
+      const node = this.views[pickTarget.r]?.[pickTarget.c];
+      if (node && node.isValid) {
+        this.applySpecialDeco(node, 'power', fruit);
+        Tween.stopAllByTarget(node);
+        node.setScale(1.28, 1.28, 1);
+        tween(node).to(0.2, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+      }
+      this.spawnBouncyScore('果力灌注!', lp.x, lp.y + this.cellSize * 0.6, true);
+      showToast(this.app, '果力充能罐：已为你灌注 1 个 Lv1 果力棋子！');
+    }
+  }
+
+  private buildWinStreakBadge(parent: Node, x: number, y: number): void {
+    const streak = this.app.dda.getWinStreak();
+    const wrap = makeNode('WinStreakBadge', parent, x, y, 134, 48);
+    this.streakBadgeNode = wrap;
+    const g = addG(wrap);
+    rr(g, -67, -22, 134, 44, 18, hex('#3D2312', 200), hex(streak >= 2 ? '#FFD166' : '#C89D6C', 210), 2);
+    for (let i = 0; i < 3; i++) {
+      const lit = streak >= i + 1;
+      circle(g, -34 + i * 18, 9, 5.2, lit ? hex('#FFB703') : hex('#6B4A32'), lit ? hex('#FFF3B0') : hex('#4A2E1A'), 1.5);
+    }
+    const labelTxt = streak >= 3 ? `连胜×${streak}·送2` : streak === 2 ? '连胜2·送1' : `连胜 ${streak}/3`;
+    makeLabel(wrap, labelTxt, 0, -9, {
+      fontSize: 13.5, color: streak >= 2 ? hex('#FFE066') : hex('#F5DFC0'), width: 122,
+    });
   }
 
 
@@ -478,10 +689,18 @@ export class GameView {
     this.makeBubbleBooster(bottom, -204, -428, 'prop_shuffle', 'prop_shuffle', '×2', () => this.useShuffleBooster());
     this.makeBubbleBooster(bottom, -62, -428, 'prop_clock', 'prop_clock', '×2', () => this.useClockBooster());
     this.makeBubbleBooster(bottom, 80, -428, 'prop_hammer', 'prop_hammer', '×2', () => this.toggleHammerMode());
-    this.makeBubbleBooster(bottom, 222, -428, 'prop_wand', 'game_hint', '提示', () => {
-      this.app.sound.play('click', 0.8);
-      if (!this.inputLocked && this.engine.status === 'playing' && !this.isGuideRestricting()) {
-        this.showHintPulse(true);
+    this.makeBubbleBooster(bottom, 222, -428, 'prop_wand', 'game_transform_mega', '限1次', () => {
+      if (this.inputLocked || this.engine.status !== 'playing' || this.isGuideRestricting()) return;
+      const ok = this.victoryBonus.triggerTransformThreeMega(this.buildVictoryBonusHost());
+      if (ok) {
+        this.app.sound.play('star', 0.9);
+        if (this.propCountLabels['game_transform_mega']) {
+          this.propCountLabels['game_transform_mega'].string = '已使用';
+        }
+        showToast(this.app, '已随机点化 3 个 Lv3 特效！');
+      } else {
+        this.app.sound.play('pop', 0.6);
+        showToast(this.app, '本关已使用过随机点化或无可用水果');
       }
     });
 
@@ -698,13 +917,23 @@ export class GameView {
       )
       .start();
 
-    // Small neat golden badge at top-right corner
+    // Small neat golden badge at top-right corner (sprite-only to keep batching intact)
     const deco = makeNode('SpecDeco', n, 0, 0, this.cellSize, this.cellSize);
     const bx = this.cellSize * 0.35, by = this.cellSize * 0.34;
-    const badgeBg = makeNode('BadgeBg', deco, bx, by, 28, 28);
-    const bg = addG(badgeBg);
-    circle(bg, 0, -1.5, 14.5, hex('#8E4F0B'));
-    circle(bg, 0, 0, 13.5, isL3 ? hex('#FFAA22') : isL2 ? hex('#FFD35C') : hex('#FFF4D6'), hex('#FFFFFF'), 2);
+    const dotFrame = this.app.frames['dot'] || null;
+    if (dotFrame) {
+      const rim = makeSprite(deco, dotFrame, bx, by - 1.5, 30, 30, 'BadgeRim');
+      rim.color = hex('#8E4F0B');
+      const whiteRim = makeSprite(deco, dotFrame, bx, by, 28, 28, 'BadgeWhite');
+      whiteRim.color = hex('#FFFFFF');
+      const fill = makeSprite(deco, dotFrame, bx, by, 24, 24, 'BadgeBg');
+      fill.color = isL3 ? hex('#FFAA22') : isL2 ? hex('#FFD35C') : hex('#FFF4D6');
+    } else {
+      const badgeBg = makeNode('BadgeBg', deco, bx, by, 28, 28);
+      const bg = addG(badgeBg);
+      circle(bg, 0, -1.5, 14.5, hex('#8E4F0B'));
+      circle(bg, 0, 0, 13.5, isL3 ? hex('#FFAA22') : isL2 ? hex('#FFD35C') : hex('#FFF4D6'), hex('#FFFFFF'), 2);
+    }
 
     if (fruit === 'watermelon') {
       makeSprite(deco, this.app.frames['star_gold'] || null, bx, by, 21, 21, 'BadgeStar');
@@ -712,9 +941,17 @@ export class GameView {
       const bl = makeSprite(deco, this.app.frames['crescent_blade'] || null, bx, by, 22, 22, 'BadgeBlade');
       bl.node.angle = -25;
     } else if (fruit === 'apple') {
-      const pg = addG(deco);
-      seg(pg, bx - 5.5, by, bx + 5.5, by, hex('#E88216'), 4.5);
-      seg(pg, bx, by - 5.5, bx, by + 5.5, hex('#E88216'), 4.5);
+      const barFrame = this.app.frames['beam_solid'] || this.app.frames['dot'] || null;
+      if (barFrame) {
+        const hBar = makeSprite(deco, barFrame, bx, by, 14, 4.5, 'BadgePlusH');
+        hBar.color = hex('#E88216');
+        const vBar = makeSprite(deco, barFrame, bx, by, 4.5, 14, 'BadgePlusV');
+        vBar.color = hex('#E88216');
+      } else {
+        const pg = addG(deco);
+        seg(pg, bx - 5.5, by, bx + 5.5, by, hex('#E88216'), 4.5);
+        seg(pg, bx, by - 5.5, bx, by + 5.5, hex('#E88216'), 4.5);
+      }
     } else if (fruit === 'starfruit') {
       const st = makeSprite(deco, this.app.frames['star'] || null, bx, by, 21, 21, 'BadgeStarRay');
       st.color = hex('#9ACD1C');
@@ -737,7 +974,12 @@ export class GameView {
   private createFruitNode(fruit: FruitType, r: number, c: number, fromRow?: number): Node {
     const p = fromRow !== undefined ? this.cellLocal(fromRow, c) : this.cellLocal(r, c);
     const n = makeNode('Fruit_' + fruit, this.fruitLayer, p.x, p.y, this.cellSize, this.cellSize);
-    makeSprite(n, this.app.frames[fruit] || null, 0, 0, this.cellSize * 0.97, this.cellSize * 0.97, 'Icon');
+    const dotFrame = this.app.frames['dot'] || null;
+    if (dotFrame) {
+      const sh = makeSprite(n, dotFrame, 0, -this.cellSize * 0.34, this.cellSize * 0.68, this.cellSize * 0.22, 'Shadow');
+      sh.color = new Color(74, 43, 16, 62);
+    }
+    makeSprite(n, this.app.frames[fruit] || null, 0, 0, this.cellSize * 0.91, this.cellSize * 0.91, 'Icon');
     this.nodeFruit.set(n, fruit);
     return n;
   }
@@ -917,9 +1159,44 @@ export class GameView {
     });
   }
 
+  private applyMovesLabelColor(moves: number): void {
+    this.movesLabel.color = moves > 0 && moves <= 3
+      ? hex('#FF4F5E')
+      : moves > 0 && moves <= 5
+        ? hex('#FFB347')
+        : hex('#FFF2CC');
+  }
+
+  private triggerAmbientFruitPulse(): void {
+    const specials: Pos[] = [];
+    const normals: Pos[] = [];
+    for (let r = 0; r < this.engine.rows; r++) {
+      for (let c = 0; c < this.engine.cols; c++) {
+        if (this.selectedCell && this.selectedCell.r === r && this.selectedCell.c === c) continue;
+        if (this.engine.frozen[r]?.[c]) continue;
+        const n = this.views[r]?.[c];
+        if (!n || !n.isValid) continue;
+        if (this.engine.specials[r]?.[c] && this.engine.specials[r][c] !== 'none') specials.push({ r, c });
+        else normals.push({ r, c });
+      }
+    }
+    const pool = specials.length > 0 && Math.random() < 0.7 ? specials : normals;
+    if (pool.length === 0) return;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    const node = this.views[pick.r]?.[pick.c];
+    const icon = node && node.isValid ? node.getChildByName('Icon') : null;
+    if (!icon || !icon.isValid) return;
+    Tween.stopAllByTarget(icon);
+    tween(icon)
+      .to(0.11, { scale: new Vec3(1.07, 0.94, 1) }, { easing: 'quadOut' })
+      .to(0.13, { scale: new Vec3(0.97, 1.06, 1) }, { easing: 'quadOut' })
+      .to(0.14, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' })
+      .start();
+  }
+
   private syncHudFromEngine(initial = false): void {
     this.movesLabel.string = String(this.engine.movesLeft);
-    this.movesLabel.color = this.engine.movesLeft <= 5 ? hex('#FF8B73') : hex('#FFF2CC');
+    this.applyMovesLabelColor(this.engine.movesLeft);
     this.scoreLabel.string = String(this.engine.score);
     this.runningScore = this.engine.baseScore;
     for (const k of Object.keys(this.engine.collected)) this.runningCollected[k] = this.engine.collected[k] || 0;
@@ -1177,7 +1454,12 @@ export class GameView {
       const icon = n.getChildByName('Icon');
       if (icon) {
         Tween.stopAllByTarget(icon);
-        tween(icon).to(0.16, { scale: new Vec3(1.13, 1.13, 1) }, { easing: 'backOut' }).start();
+        // Q 弹果冻选中挤压与回弹
+        tween(icon)
+          .to(0.06, { scale: new Vec3(1.13, 0.89, 1) }, { easing: 'quadOut' })
+          .to(0.08, { scale: new Vec3(0.95, 1.15, 1) }, { easing: 'quadOut' })
+          .to(0.10, { scale: new Vec3(1.11, 1.11, 1) }, { easing: 'backOut' })
+          .start();
       }
     }
   }
@@ -1255,8 +1537,16 @@ export class GameView {
   // ---------------------------------------------------------------------------
 
   async attemptSwap(a: Pos, b: Pos): Promise<void> {
-    if (this.inputLocked || this.destroyed || this.engine.status !== 'playing') return;
+    if (this.destroyed || this.engine.status !== 'playing') return;
     if (Math.abs(a.r - b.r) + Math.abs(a.c - b.c) !== 1) return;
+    if (this.inputLocked) {
+      // Input pre-buffering (Royal Match style): queue the latest valid swipe during cascades
+      if (!this.guideActive && !this.hammerMode && !this.app.isModalOpen()) {
+        this.pendingSwap = { a: { r: a.r, c: a.c }, b: { r: b.r, c: b.c } };
+      }
+      return;
+    }
+    this.pendingSwap = null;
 
     if (this.guideActive && this.guideKind === 'swap') {
       const gs = this.currentSwapGuide();
@@ -1284,7 +1574,14 @@ export class GameView {
     this.lastMovePowers = outcome.valid ? outcome.powers : [];
     if (!outcome.valid) {
       await this.animateInvalidSwap(a, b);
-      if (!this.destroyed) this.inputLocked = false;
+      if (!this.destroyed) {
+        this.inputLocked = false;
+        const ps = this.pendingSwap;
+        this.pendingSwap = null;
+        if (ps && !this.app.isModalOpen() && this.engine.status === 'playing') {
+          void this.attemptSwap(ps.a, ps.b);
+        }
+      }
       return;
     }
 
@@ -1326,13 +1623,23 @@ export class GameView {
 
     // Unlock input unless modal or tutorial dialog opened.
     if (!this.app.isModalOpen() && this.engine.status === 'playing') {
-      if (this.guideActive && this.guideKind === 'dialog') this.inputLocked = true;
-      else this.inputLocked = false;
+      if (this.guideActive && this.guideKind === 'dialog') {
+        this.inputLocked = true;
+        this.pendingSwap = null;
+      } else {
+        this.inputLocked = false;
+        const ps = this.pendingSwap;
+        this.pendingSwap = null;
+        if (ps && !this.guideActive && !this.hammerMode) {
+          void this.attemptSwap(ps.a, ps.b);
+        }
+      }
     }
   }
 
 
   private finishingPaceMul(): number {
+    if (this.bonusSpeedMultiplier > 1) return 1 / this.bonusSpeedMultiplier;
     return this.engine.status !== 'playing' ? 0.6 : 1;
   }
 
@@ -1372,13 +1679,18 @@ export class GameView {
       if (this.destroyed) return;
       tween(na).to(0.13, { position: pa }, { easing: 'backOut' }).start();
       tween(nb).to(0.13, { position: pb }, { easing: 'backOut' }).start();
-      this.spawnFloatText('3 个同色连线才能消', (pa.x + pb.x) / 2, (pa.y + pb.y) / 2 + 26, hex('#5A3418'), 20);
+      const sa = this.engine.specials[a.r]?.[a.c] || 'none';
+      const sb = this.engine.specials[b.r]?.[b.c] || 'none';
+      const hintTxt = (sa !== 'none') !== (sb !== 'none')
+        ? '特效需凑 3 个同色连线，或与另一特效对换'
+        : '3 个同色连线才能消';
+      this.spawnFloatText(hintTxt, (pa.x + pb.x) / 2, (pa.y + pb.y) / 2 + 26, hex('#5A3418'), 19);
       await this.wait(0.14);
       if (this.destroyed) return;
-      // Tiny tactile horizontal wiggle after bounce back
+      // Tiny tactile horizontal wiggle + jelly squash after bounce back
       const baseA = na.position.x, baseB = nb.position.x;
-      tween(na).to(0.035, { position: new Vec3(baseA - 6, pa.y, 0) }).to(0.035, { position: new Vec3(baseA + 6, pa.y, 0) }).to(0.035, { position: new Vec3(baseA, pa.y, 0) }).start();
-      tween(nb).to(0.035, { position: new Vec3(baseB + 6, pb.y, 0) }).to(0.035, { position: new Vec3(baseB - 6, pb.y, 0) }).to(0.035, { position: new Vec3(baseB, pb.y, 0) }).start();
+      tween(na).to(0.035, { position: new Vec3(baseA - 6, pa.y, 0), scale: new Vec3(1.06, 0.94, 1) }).to(0.035, { position: new Vec3(baseA + 6, pa.y, 0), scale: new Vec3(0.96, 1.05, 1) }).to(0.04, { position: new Vec3(baseA, pa.y, 0), scale: new Vec3(1, 1, 1) }).start();
+      tween(nb).to(0.035, { position: new Vec3(baseB + 6, pb.y, 0), scale: new Vec3(1.06, 0.94, 1) }).to(0.035, { position: new Vec3(baseB - 6, pb.y, 0), scale: new Vec3(0.96, 1.05, 1) }).to(0.04, { position: new Vec3(baseB, pb.y, 0), scale: new Vec3(1, 1, 1) }).start();
       await this.wait(0.11);
     }
   }
@@ -1402,11 +1714,17 @@ export class GameView {
       if (this.destroyed) return;
     }
 
-    // Moves HUD immediate update
+    // Moves HUD immediate update with two-tier low-moves warning (<6 warm amber, <=3 red urgency pulse)
     this.movesLabel.string = String(this.engine.movesLeft);
-    this.movesLabel.color = this.engine.movesLeft <= 5 ? hex('#FF8B73') : hex('#FFF2CC');
+    const isUrgent = this.engine.movesLeft > 0 && this.engine.movesLeft <= 3;
+    const isWarn = this.engine.movesLeft > 3 && this.engine.movesLeft <= 5;
+    this.applyMovesLabelColor(this.engine.movesLeft);
     Tween.stopAllByTarget(this.movesLabel.node);
-    tween(this.movesLabel.node).to(0.08, { scale: new Vec3(1.25, 1.25, 1) }).to(0.14, { scale: new Vec3(1, 1, 1) }).start();
+    const popScale = isUrgent ? 1.36 : isWarn ? 1.28 : 1.20;
+    tween(this.movesLabel.node)
+      .to(0.08, { scale: new Vec3(popScale, popScale, 1) }, { easing: 'quadOut' })
+      .to(0.16, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' })
+      .start();
 
     await this.animateStepsList(outcome.steps);
     if (this.destroyed) return;
@@ -1422,14 +1740,33 @@ export class GameView {
   private playPowerEffects(powers: PowerEvent[]): void {
     const playedSounds = new Set<string>();
     const hasMega = powers.some((p) => p.combo === 'same');
+    const hasMegaPair = powers.some((p) => p.comboTier === 'l3_l3' || p.megaPair);
+    const hasL3L2 = !hasMegaPair && powers.some((p) => p.comboTier === 'l3_l2');
     const hasMix = powers.some((p) => p.combo === 'mix');
-    const bigFocus = hasMega || powers.some((p) => p.level >= 3);
+    const bigFocus = hasMegaPair || hasL3L2 || hasMega;
     if (bigFocus) {
-      // 商用升级：Lv3 / 双特效合体前，背景压暗 + 短暂顿帧，让大招更有“蓄力”感。
-      this.vfx.playDimFocus(95, 0.22);
-      this.vfx.hitStop(45);
+      // 压暗遮罩仅留给高光组合技（Lv3+Lv3 / Lv3+Lv2 / 同色合体），普通单特效保持棋盘明亮清晰
+      const dimAlpha = hasMegaPair ? 155 : hasL3L2 ? 115 : 95;
+      const dimHold = hasMegaPair ? 0.42 : hasL3L2 ? 0.28 : 0.22;
+      const hitMs = hasMegaPair ? 80 : hasL3L2 ? 55 : 42;
+      this.vfx.playDimFocus(dimAlpha, dimHold);
+      this.vfx.hitStop(hitMs);
     }
     this.app.sound.vibrate(bigFocus ? 'heavy' : 'medium');
+
+    if (hasMegaPair) {
+      const mp = powers.find((p) => p.comboTier === 'l3_l3' || p.megaPair)!;
+      const corePos = this.cellLocal(mp.core.r, mp.core.c);
+      this.app.sound.play('win', 1.0, 200);
+      this.app.sound.play('boom', 1.0, 80);
+      this.playMegaPairUltimateFx(corePos.x, corePos.y, mp.fruit);
+    } else if (hasL3L2) {
+      const mp = powers.find((p) => p.comboTier === 'l3_l2')!;
+      const corePos = this.cellLocal(mp.core.r, mp.core.c);
+      this.app.sound.play('win', 0.8, 180);
+      this.app.sound.play('star', 1.0, 60);
+      this.playL3L2ComboFx(corePos.x, corePos.y, mp.fruit);
+    }
 
     for (const p of powers) {
       if (!playedSounds.has(p.fruit) && p.fruit === 'watermelon') {
@@ -1438,7 +1775,7 @@ export class GameView {
         this.app.sound.play(snd, 1.0, 60);
       }
     }
-    if (hasMega) this.app.sound.play('win', 0.75, 200);
+    if (hasMega && !hasMegaPair && !hasL3L2) this.app.sound.play('win', 0.75, 200);
 
     const colorsFor = (fruit: FruitType) => {
       if (fruit === 'watermelon') return { body: hex('#FF3355'), glow: hex('#FF859B') };
@@ -1501,11 +1838,11 @@ export class GameView {
     });
 
     // Banner & impact shake（改走 VfxManager，统一衰减震屏）
-    const amp = hasMega ? 14 : powers.some((p) => p.level >= 3) ? 13 : powers.some((p) => p.level === 2) ? 10 : 6;
-    const durS = hasMega ? 0.42 : 0.3;
+    const amp = hasMegaPair ? 20 : hasL3L2 ? 15 : hasMega ? 13 : powers.some((p) => p.level >= 3) ? 11 : powers.some((p) => p.level === 2) ? 8 : 5;
+    const durS = hasMegaPair ? 0.58 : hasL3L2 ? 0.44 : hasMega ? 0.38 : 0.28;
     this.vfx.shake(amp, durS);
 
-    if (hasMega) {
+    if (hasMega && !hasMegaPair && !hasL3L2) {
       const mp = powers.find((p) => p.combo === 'same')!;
       this.playMegaFlash(hex('#FFE680'));
       this.showMegaBanner('双核合体 · ' + COMBO_NAMES[mp.fruit] + '！');
@@ -1524,9 +1861,9 @@ export class GameView {
       tween(op).delay(0.85).to(0.3, { opacity: 0 }).call(() => {
         if (n.isValid) n.destroy();
       }).start();
-    } else if (hasMix) {
+    } else if (hasMix && !hasMegaPair && !hasL3L2) {
       this.showBannerPill('双技齐发 · 双重爆发！', hex('#4FC3E8'), hex('#257A99'), 'skin_blue');
-    } else {
+    } else if (!hasMegaPair && !hasL3L2) {
       const first = powers[0];
       const skin = first.fruit === 'watermelon' || first.fruit === 'cherry' ? 'skin_red' : first.fruit === 'banana' ? 'skin_gold' : first.fruit === 'apple' ? 'skin_blue' : 'skin_green';
       let title = '果力爆发！';
@@ -1773,33 +2110,45 @@ export class GameView {
     tween(op).delay(delay + 0.08).to(0.15, { opacity: 0 }).start();
   }
 
-  /** Starfruit cosmic cross: 4 giant star-lance spears from board center forming a blazing X + comet stars. */
+  /** Starfruit cosmic cross: crisp blazing X-slash with pooled core charge, white-hot cutting edges & comet tips. */
   private playStarfruitCosmicCross(p: PowerEvent, baseDelay: number): void {
     const isL3 = p.combo === 'same' || p.level === 3;
     const centerR = (this.level.rows - 1) / 2, centerC = (this.level.cols - 1) / 2;
     const cp = this.cellLocal(centerR, centerC);
 
     this.app.sound.play('star', 1.0, 40);
-    if (isL3) this.app.sound.play('win', 0.32, 120);
+    if (isL3) this.app.sound.play('win', 0.35, 120);
 
     const dirs: { dr: number; dc: number }[] = [{ dr: -1, dc: -1 }, { dr: -1, dc: 1 }, { dr: 1, dc: -1 }, { dr: 1, dc: 1 }];
+    const rayFrame = this.app.frames['star_ray'] || this.app.frames['star'] || null;
 
-    for (const [idx, col] of [[0, hex('#D4FA66')], [1, hex('#FFFFFF')]] as [number, Color][]) {
-      const sp = makeSprite(this.fxBoardLayer, this.app.frames['star_ray'] || null, cp.x, cp.y, this.cellSize * (idx === 0 ? 2.8 : 1.9), this.cellSize * (idx === 0 ? 2.8 : 1.9), 'StarCoreCharge');
-      sp.color = col;
-      const n = sp.node;
-      const op = n.addComponent(UIOpacity);
-      n.setScale(0.2, 0.2, 1);
-      n.angle = idx === 0 ? 0 : 45;
-      tween(n).delay(baseDelay).to(0.14, { scale: new Vec3(1.1, 1.1, 1), angle: n.angle + (idx === 0 ? 80 : -80) }, { easing: 'quadOut' }).start();
-      tween(n).delay(baseDelay + 0.14).to(0.24, { scale: new Vec3(0.2, 0.2, 1), angle: n.angle + (idx === 0 ? 150 : -150) }).call(() => {
-        if (n.isValid) n.destroy();
-      }).start();
-      tween(op).delay(baseDelay + 0.14).to(0.24, { opacity: 0 }).start();
+    // 1) Pooled counter-rotating center star core (single chained tween per node, no competing tweens)
+    if (rayFrame) {
+      for (const [idx, col, szMul, dirSign] of [
+        [0, hex('#D4FA66'), isL3 ? 3.2 : 2.5, 1],
+        [1, hex('#FFFFFF'), isL3 ? 2.2 : 1.7, -1],
+      ] as [number, Color, number, number][]) {
+        const fx = this.acquireFxSprite('glow', this.fxBoardLayer, rayFrame, cp.x, cp.y, this.cellSize * szMul, this.cellSize * szMul, col, 240, 'StarCoreCharge');
+        fx.node.setScale(0.22, 0.22, 1);
+        fx.node.angle = idx === 0 ? 0 : 45;
+        tween(fx.node)
+          .delay(baseDelay)
+          .to(0.12, { scale: new Vec3(1.22, 1.22, 1), angle: fx.node.angle + 75 * dirSign }, { easing: 'quadOut' })
+          .to(0.24, { scale: new Vec3(0.18, 0.18, 1), angle: fx.node.angle + 165 * dirSign }, { easing: 'quadIn' })
+          .call(() => this.releaseFxSprite('glow', fx.node, 40))
+          .start();
+        tween(fx.op).delay(baseDelay + 0.14).to(0.22, { opacity: 0 }).start();
+      }
     }
-    this.spawnGlowFlash(cp.x, cp.y, hex('#F4FFD6'), this.cellSize * (isL3 ? 5.0 : 3.8), 0.3, baseDelay);
-    this.spawnShockRingSprite(cp.x, cp.y, hex('#C8F05A'), isL3 ? 3.4 : 2.4, 0.42, baseDelay);
 
+    // 2) Crisp white-hot center cross flare + dual shock rings
+    this.spawnGlowFlash(cp.x, cp.y, hex('#FFFFFF'), this.cellSize * (isL3 ? 3.2 : 2.4), 0.18, baseDelay);
+    this.spawnGlowFlash(cp.x, cp.y, hex('#DDFD78'), this.cellSize * (isL3 ? 5.2 : 3.8), 0.34, baseDelay);
+    this.spawnShockRingSprite(cp.x, cp.y, hex('#C8F05A'), isL3 ? 3.8 : 2.6, 0.44, baseDelay);
+    this.spawnShockRingSprite(cp.x, cp.y, hex('#FFFFFF'), isL3 ? 2.8 : 2.0, 0.34, baseDelay + 0.05);
+
+    // 3) 4 razor-sharp blazing diagonal X-blades (outer lime glow + gold body + crisp white cutting edge)
+    const lanceFrame = this.app.frames['star_lance'] || this.app.frames['beam_solid'] || null;
     dirs.forEach((dir, di) => {
       const probe = this.cellLocal(centerR + dir.dr, centerC + dir.dc);
       const vx = probe.x - cp.x, vy = probe.y - cp.y;
@@ -1807,7 +2156,6 @@ export class GameView {
       const ux = vx / unitLen, uy = vy / unitLen;
       const angleDeg = Math.atan2(uy, ux) * 180 / Math.PI;
 
-      // Exact farthest projection of this quadrant's cleared diagonal cells
       let maxProj = unitLen * 0.6;
       for (const cell of p.cells) {
         if ((cell.r - centerR) * dir.dr >= 0 && (cell.c - centerC) * dir.dc >= 0) {
@@ -1817,39 +2165,42 @@ export class GameView {
         }
       }
 
-      const len = isL3 ? this.span * 0.78 : maxProj + unitLen * 0.52;
-      const d = baseDelay + di * 0.012;
+      const len = isL3 ? this.span * 0.82 : maxProj + unitLen * 0.56;
+      const d = baseDelay + (di % 2) * 0.018;
+      const w = this.cellSize * (isL3 ? 1.85 : p.level === 2 ? 1.48 : 1.18);
 
-      const w = this.cellSize * (isL3 ? 1.75 : p.level === 2 ? 1.42 : 1.15);
       const n = makeNode('StarLance', this.fxBoardLayer, cp.x, cp.y, len, w);
       const ut = n.getComponent(UITransform);
       if (ut) ut.setAnchorPoint(0, 0.5);
       n.angle = angleDeg;
 
-      const outer = makeSprite(n, this.app.frames['star_lance'] || null, len / 2, 0, len, w, 'LanceOuter');
-      outer.color = hex('#B6F24A');
-      const mid = makeSprite(n, this.app.frames['star_lance'] || null, len / 2, 0, len, w * 0.68, 'LanceMid');
+      const outer = makeSprite(n, lanceFrame, len / 2, 0, len, w, 'LanceOuter');
+      outer.color = hex('#A8F03A');
+      const mid = makeSprite(n, lanceFrame, len / 2, 0, len, w * 0.64, 'LanceMid');
       mid.color = hex('#FFE65A');
-      makeSprite(n, this.app.frames['star_lance'] || null, len / 2, 0, len, w * 0.5, 'LanceCore');
+      const edge = makeSprite(n, lanceFrame, len / 2, 0, len, Math.max(10, w * 0.24), 'LanceCore');
+      edge.color = hex('#FFFFFF');
 
       const op = n.addComponent(UIOpacity);
-      n.setScale(0.02, 0.3, 1);
+      n.setScale(0.04, 0.25, 1);
       tween(n)
         .delay(d)
-        .to(0.13, { scale: new Vec3(1.06, 1.14, 1) }, { easing: 'quadOut' })
-        .to(0.06, { scale: new Vec3(1, 1, 1) }, { easing: 'quadInOut' })
-        .delay(0.17)
-        .to(0.19, { scale: new Vec3(1.04, 0.05, 1) }, { easing: 'quadIn' })
+        .to(0.11, { scale: new Vec3(1.08, 1.22, 1) }, { easing: 'quadOut' })
+        .to(0.07, { scale: new Vec3(1, 0.92, 1) }, { easing: 'quadInOut' })
+        .delay(0.14)
+        .to(0.18, { scale: new Vec3(1.05, 0.04, 1) }, { easing: 'quadIn' })
         .call(() => { if (n.isValid) n.destroy(); })
         .start();
-      tween(op).delay(d + 0.36).to(0.19, { opacity: 0 }).start();
+      tween(op).delay(d + 0.32).to(0.18, { opacity: 0 }).start();
 
-      this.spawnStarProjectiles(cp.x, cp.y, cp.x + ux * len, cp.y + uy * len, 2, 'star_ray', hex('#E6FF8A'), this.cellSize * 0.78, d + 0.04, false);
+      // Diagonal comet sparkles flying to the blade tips
+      this.spawnStarProjectiles(cp.x, cp.y, cp.x + ux * len, cp.y + uy * len, isL3 ? 3 : 2, 'star_ray', hex('#EEFF99'), this.cellSize * 0.72, d + 0.03, true);
 
-      // Compact sharp starburst right on the outermost diagonal cell (never outside Lv1/Lv2 window!)
       const tipX = cp.x + ux * maxProj;
       const tipY = cp.y + uy * maxProj;
-      this.spawnGlowFlash(tipX, tipY, hex('#F2FF9E'), this.cellSize * 1.8, 0.26, d + 0.12);
+      this.spawnGlowFlash(tipX, tipY, hex('#FFFFFF'), this.cellSize * 1.45, 0.2, d + 0.1);
+      this.spawnGlowFlash(tipX, tipY, hex('#D9FF6B'), this.cellSize * 2.1, 0.28, d + 0.11);
+      this.burstParticles(tipX, tipY, isL3 ? 6 : 4, ['#FFFFFF', '#E6FF78', '#B4E03E'], this.cellSize * 1.15, true);
       for (let k = 0; k < 4; k++) {
         const ang = (k / 4) * Math.PI * 2 + 0.6 + di;
         const bx = tipX + Math.cos(ang) * this.cellSize * 0.36;
@@ -2087,43 +2438,100 @@ export class GameView {
     }).start();
   }
 
-  private spawnGlowFlash(x: number, y: number, color: Color, size: number, dur: number, delay = 0): void {
-    const sp = makeSprite(this.fxBoardLayer, this.app.frames['burst_glow'] || this.app.frames['dot'], x, y, size, size, 'GlowFlash');
+  private acquireFxSprite(
+    poolKey: string,
+    parent: Node,
+    frame: SpriteFrame | null,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    color: Color,
+    opacity = 255,
+    name = poolKey
+  ): { node: Node; sp: Sprite; op: UIOpacity } {
+    let pool = this.fxPools.get(poolKey);
+    if (!pool) {
+      pool = [];
+      this.fxPools.set(poolKey, pool);
+    }
+    while (pool.length > 0) {
+      const n = pool.pop()!;
+      if (!n.isValid) continue;
+      const entry = this.fxCache.get(n);
+      if (!entry) { n.destroy(); continue; }
+      Tween.stopAllByTarget(n);
+      Tween.stopAllByTarget(entry.op);
+      if (n.parent !== parent) n.parent = parent;
+      n.active = true;
+      n.setPosition(x, y, 0);
+      n.setScale(1, 1, 1);
+      n.angle = 0;
+      entry.ut.setContentSize(w, h);
+      if (entry.sp.spriteFrame !== frame) entry.sp.spriteFrame = frame;
+      entry.sp.color = color;
+      entry.op.opacity = opacity;
+      return { node: n, sp: entry.sp, op: entry.op };
+    }
+    const sp = makeSprite(parent, frame, x, y, w, h, name);
     sp.color = color;
-    const n = sp.node;
-    const op = n.addComponent(UIOpacity);
-    n.setScale(0.4, 0.4, 1);
-    tween(n).delay(delay).to(dur, { scale: new Vec3(1.4, 1.4, 1) }, { easing: 'quadOut' }).call(() => {
-      if (n.isValid) n.destroy();
+    const node = sp.node;
+    const op = node.addComponent(UIOpacity);
+    op.opacity = opacity;
+    const ut = node.getComponent(UITransform) || node.addComponent(UITransform);
+    this.fxCache.set(node, { sp, op, ut });
+    return { node, sp, op };
+  }
+
+  private releaseFxSprite(poolKey: string, node: Node, maxSize = 64): void {
+    if (!node.isValid) return;
+    Tween.stopAllByTarget(node);
+    const entry = this.fxCache.get(node);
+    if (entry) Tween.stopAllByTarget(entry.op);
+    if (this.destroyed) {
+      node.destroy();
+      return;
+    }
+    let pool = this.fxPools.get(poolKey);
+    if (!pool) {
+      pool = [];
+      this.fxPools.set(poolKey, pool);
+    }
+    if (pool.length >= maxSize) {
+      node.destroy();
+      return;
+    }
+    node.active = false;
+    pool.push(node);
+  }
+
+  private spawnGlowFlash(x: number, y: number, color: Color, size: number, dur: number, delay = 0): void {
+    const fx = this.acquireFxSprite('glow', this.fxBoardLayer, this.app.frames['burst_glow'] || this.app.frames['dot'] || null, x, y, size, size, color, 255, 'GlowFlash');
+    fx.node.setScale(0.4, 0.4, 1);
+    tween(fx.node).delay(delay).to(dur, { scale: new Vec3(1.4, 1.4, 1) }, { easing: 'quadOut' }).call(() => {
+      this.releaseFxSprite('glow', fx.node, 36);
     }).start();
-    tween(op).delay(delay).to(dur, { opacity: 0 }).start();
+    tween(fx.op).delay(delay).to(dur, { opacity: 0 }).start();
   }
 
   private spawnShockRingSprite(x: number, y: number, color: Color, scaleMult: number, dur: number, delay = 0): void {
-    const sp = makeSprite(this.fxBoardLayer, this.app.frames['shock_ring'] || null, x, y, this.cellSize, this.cellSize, 'RingTex');
-    sp.color = color;
-    const n = sp.node;
-    const op = n.addComponent(UIOpacity);
-    n.setScale(0.25, 0.25, 1);
-    tween(n).delay(delay).to(dur, { scale: new Vec3(scaleMult, scaleMult, 1) }, { easing: 'quadOut' }).call(() => {
-      if (n.isValid) n.destroy();
+    const fx = this.acquireFxSprite('ring', this.fxBoardLayer, this.app.frames['shock_ring'] || null, x, y, this.cellSize, this.cellSize, color, 255, 'RingTex');
+    fx.node.setScale(0.25, 0.25, 1);
+    tween(fx.node).delay(delay).to(dur, { scale: new Vec3(scaleMult, scaleMult, 1) }, { easing: 'quadOut' }).call(() => {
+      this.releaseFxSprite('ring', fx.node, 36);
     }).start();
-    tween(op).delay(delay).to(dur * 0.88, { opacity: 0 }).start();
+    tween(fx.op).delay(delay).to(dur * 0.88, { opacity: 0 }).start();
   }
 
   private spawnSplatStamp(x: number, y: number, color: Color, sizeMult: number, delay = 0): void {
     if (sizeMult <= 0) return;
-    const sp = makeSprite(this.fxBoardLayer, this.app.frames['juice_splat'] || null, x, y, this.cellSize, this.cellSize, 'SplatTex');
-    sp.color = color;
-    const n = sp.node;
-    n.angle = ((x * 13 + y * 29) % 360 + 360) % 360;
-    const op = n.addComponent(UIOpacity);
-    op.opacity = 175;
-    n.setScale(0.3, 0.3, 1);
-    tween(n).delay(delay).to(0.14, { scale: new Vec3(sizeMult, sizeMult, 1) }, { easing: 'backOut' }).to(0.24, { scale: new Vec3(sizeMult * 1.1, sizeMult * 1.1, 1) }).call(() => {
-      if (n.isValid) n.destroy();
+    const fx = this.acquireFxSprite('splat', this.fxBoardLayer, this.app.frames['juice_splat'] || null, x, y, this.cellSize, this.cellSize, color, 175, 'SplatTex');
+    fx.node.angle = ((x * 13 + y * 29) % 360 + 360) % 360;
+    fx.node.setScale(0.3, 0.3, 1);
+    tween(fx.node).delay(delay).to(0.14, { scale: new Vec3(sizeMult, sizeMult, 1) }, { easing: 'backOut' }).to(0.24, { scale: new Vec3(sizeMult * 1.1, sizeMult * 1.1, 1) }).call(() => {
+      this.releaseFxSprite('splat', fx.node, 36);
     }).start();
-    tween(op).delay(delay + 0.1).to(0.2, { opacity: 0 }).start();
+    tween(fx.op).delay(delay + 0.1).to(0.2, { opacity: 0 }).start();
   }
 
   private spawnFlyingBlades(ax: number, ay: number, bx: number, by: number, count: number, delay: number, bladeSize: number): void {
@@ -2159,6 +2567,125 @@ export class GameView {
     }
   }
 
+  /** Lv3 + Lv2 high-tier combo VFX: warm amber-gold flash, twin shock rings, 4-direction golden cross flare. */
+  private playL3L2ComboFx(cx: number, cy: number, fruit: FruitType): void {
+    this.playMegaFlash(hex('#FFD266'));
+    this.spawnShockRingSprite(cx, cy, hex('#FF9F1C'), 4.4, 0.48, 0);
+    this.spawnShockRingSprite(cx, cy, hex('#FFFFFF'), 3.2, 0.36, 0.06);
+
+    const rayFrame = this.app.frames['star_ray'] || null;
+    if (rayFrame) {
+      const sz = this.span * 0.78;
+      const fx = this.acquireFxSprite('glow', this.fxBoardLayer, rayFrame, cx, cy, sz, sz, hex('#FFE066'), 210, 'L3L2Ray');
+      fx.node.setScale(0.32, 0.32, 1);
+      tween(fx.node).to(0.52, { scale: new Vec3(1.12, 1.12, 1), angle: 120 }, { easing: 'quadOut' }).call(() => {
+        this.releaseFxSprite('glow', fx.node, 36);
+      }).start();
+      tween(fx.op).delay(0.2).to(0.32, { opacity: 0 }).start();
+    }
+
+    const reach = this.span * 0.68;
+    for (let i = 0; i < 4; i++) {
+      const ang = (i * Math.PI) / 2;
+      this.spawnLaserBeam(cx, cy, cx + Math.cos(ang) * reach, cy + Math.sin(ang) * reach, hex('#FFB800'), hex('#FFF09A'), 38, 0.5, i * 0.02);
+    }
+    this.spawnHeroFruitEmblem(fruit, cx, cy, this.cellSize * 2.5);
+    this.burstParticles(cx, cy, 18, ['#FFD84D', '#FF9F1C', '#FFFFFF'], this.cellSize * 3.0, true);
+    this.showMegaBanner('神级合鸣 · 三二合体！');
+  }
+
+  /** Lv3 + Lv3 ultimate combo VFX: dazzling multi-wave rainbow-gold starburst, triple shockwaves & glitter shower. */
+  private playMegaPairUltimateFx(cx: number, cy: number, fruit: FruitType): void {
+    // 1) Two-stage cinematic flash (warm gold -> crisp white peak)
+    this.playMegaFlash(hex('#FFE066'));
+    this.wait(0.08).then(() => {
+      if (!this.destroyed) this.playMegaFlash(hex('#FFFFFF'));
+    });
+
+    // 2) Triple staggered expanding shock rings (crimson -> gold -> cyan-white)
+    this.spawnShockRingSprite(cx, cy, hex('#FF3355'), 6.4, 0.64, 0);
+    this.spawnShockRingSprite(cx, cy, hex('#FFD84D'), 5.3, 0.54, 0.06);
+    this.spawnShockRingSprite(cx, cy, hex('#7CE8FF'), 4.2, 0.44, 0.12);
+
+    // 3) Counter-rotating triple layered star rays (gold + rose + white core)
+    const rayFrame = this.app.frames['star_ray'] || null;
+    if (rayFrame) {
+      const layers: [number, Color, number, number, number][] = [
+        [this.span * 1.28, hex('#FFE36E'), 225, 190, 0],
+        [this.span * 1.02, hex('#FF5F8F'), 205, -175, 0.03],
+        [this.span * 0.72, hex('#FFFFFF'), 235, 240, 0.05],
+      ];
+      for (const [sz, col, alpha, rot, d] of layers) {
+        const fx = this.acquireFxSprite('glow', this.fxBoardLayer, rayFrame, cx, cy, sz, sz, col, alpha, 'MegaRay');
+        fx.node.setScale(0.24, 0.24, 1);
+        tween(fx.node)
+          .delay(d)
+          .to(0.18, { scale: new Vec3(1.24, 1.24, 1), angle: rot * 0.45 }, { easing: 'quadOut' })
+          .to(0.56, { scale: new Vec3(1.04, 1.04, 1), angle: rot }, { easing: 'quadInOut' })
+          .call(() => this.releaseFxSprite('glow', fx.node, 40))
+          .start();
+        tween(fx.op).delay(d + 0.34).to(0.4, { opacity: 0 }).start();
+      }
+    }
+
+    // 4) 12-direction rainbow-gold laser starburst sweeping the entire board
+    const reach = this.span * 0.96;
+    const beamColors: [Color, Color][] = [
+      [hex('#FFE033'), hex('#FF6B35')],
+      [hex('#FF4D88'), hex('#FFC0D9')],
+      [hex('#4FC3F7'), hex('#E1F5FE')],
+    ];
+    for (let i = 0; i < 12; i++) {
+      const ang = (i * Math.PI) / 6;
+      const [body, glow] = beamColors[i % beamColors.length];
+      this.spawnLaserBeam(
+        cx,
+        cy,
+        cx + Math.cos(ang) * reach,
+        cy + Math.sin(ang) * reach,
+        body,
+        glow,
+        i % 2 === 0 ? 54 : 34,
+        0.74,
+        i * 0.012
+      );
+    }
+
+    // 5) Corner-to-corner sweeping glitter rain + hero fruit emblem
+    this.spawnHeroFruitEmblem(fruit, cx, cy, this.cellSize * 3.4);
+    this.burstParticles(cx, cy, 32, ['#FFE34D', '#FF5F8F', '#7CE8FF', '#FFFFFF'], this.cellSize * 4.5, true);
+    const half = this.span * 0.38;
+    const corners: [number, number][] = [[-half, -half], [half, -half], [-half, half], [half, half]];
+    corners.forEach(([ox, oy], ci) => {
+      this.wait(0.08 + ci * 0.03).then(() => {
+        if (this.destroyed) return;
+        this.spawnGlowFlash(ox, oy, hex('#FFE680'), this.cellSize * 2.2, 0.28, 0);
+        this.burstParticles(ox, oy, 8, ['#FFE34D', '#FFFFFF', '#FF85A2'], this.cellSize * 1.6, true);
+      });
+    });
+
+    // 6) Dramatic banner & impact stamp
+    this.showMegaBanner('双三级神技 · 全屏果皇爆发！');
+    const stamp = makeLabel(this.fxBoardLayer, '果皇降临!!', 0, this.span / 2 - 58, {
+      fontSize: 60,
+      color: hex('#FFF066'),
+      outlineColor: hex('#8B1E0B'),
+      outlineWidth: 11,
+      shadow: true,
+      width: 560,
+    });
+    const n = stamp.node;
+    const op = n.addComponent(UIOpacity);
+    n.setScale(0.18, 0.18, 1);
+    tween(n)
+      .to(0.22, { scale: new Vec3(1.32, 1.32, 1) }, { easing: 'backOut' })
+      .to(0.12, { scale: new Vec3(1.04, 1.04, 1) })
+      .start();
+    tween(op).delay(1.0).to(0.34, { opacity: 0 }).call(() => {
+      if (n.isValid) n.destroy();
+    }).start();
+  }
+
   private playMegaFlash(color: Color): void {
     const n = makeNode('MegaFlash', this.root, 0, 0, 1400, 2200);
     rectFill(addG(n), 0, 0, 1400, 2200, new Color(color.r, color.g, color.b, 110));
@@ -2183,6 +2710,27 @@ export class GameView {
   }
 
   private drawExpandingRing(x: number, y: number, radius: number, color: Color, rimOnly = false): void {
+    const ringFrame = this.app.frames['shock_ring'] || null;
+    if (ringFrame) {
+      const fx = this.acquireFxSprite(
+        'ring',
+        this.fxBoardLayer,
+        ringFrame,
+        x,
+        y,
+        radius * 2,
+        radius * 2,
+        rimOnly ? new Color(color.r, color.g, color.b, 190) : new Color(color.r, color.g, color.b, 240),
+        rimOnly ? 185 : 235,
+        'ShockRing'
+      );
+      fx.node.setScale(0.22, 0.22, 1);
+      tween(fx.node).to(0.22, { scale: new Vec3(1.22, 1.22, 1) }, { easing: 'quadOut' }).start();
+      tween(fx.op).to(0.24, { opacity: 0 }).call(() => {
+        this.releaseFxSprite('ring', fx.node, 36);
+      }).start();
+      return;
+    }
     const n = makeNode('ShockRing', this.fxBoardLayer, x, y, radius * 2, radius * 2);
     const g = addG(n);
     if (rimOnly) {
@@ -2215,25 +2763,23 @@ export class GameView {
   }
 
   private burstParticles(x: number, y: number, count: number, colors: string[], spread: number, useStar: boolean): void {
-    const frame = this.app.frames[useStar ? 'star' : 'dot'];
+    const frame = this.app.frames[useStar ? 'star' : 'dot'] || null;
+    const key = useStar ? 'glint' : 'drop';
     for (let i = 0; i < count; i++) {
       const ang = (Math.PI * 2 * i) / count + Math.random() * 0.5;
       const dist = spread * (0.45 + Math.random() * 0.65);
       const s = useStar ? 16 + Math.random() * 14 : 16 + Math.random() * 18;
-      const p = makeSprite(this.fxBoardLayer, frame || null, x, y, s, s, 'Particle');
-      p.color = hex(colors[i % colors.length]);
-      const op = p.node.addComponent(UIOpacity);
+      const fx = this.acquireFxSprite(key, this.fxBoardLayer, frame, x, y, s, s, hex(colors[i % colors.length]), 255, 'Particle');
       const dur = 0.38 + Math.random() * 0.24;
       const tx = x + Math.cos(ang) * dist;
       const ty = y + Math.sin(ang) * dist + 10;
-      tween(p.node)
+      tween(fx.node)
         .to(dur, { position: new Vec3(tx, ty, 0), scale: new Vec3(0.25, 0.25, 1), angle: Math.random() * 180 }, { easing: 'quadOut' })
         .call(() => {
-          Tween.stopAllByTarget(op);
-          if (p.node.isValid) p.node.destroy();
+          this.releaseFxSprite(key, fx.node, 72);
         })
         .start();
-      tween(op).to(dur, { opacity: 0 }).start();
+      tween(fx.op).to(dur, { opacity: 0 }).start();
     }
   }
 
@@ -2315,10 +2861,38 @@ export class GameView {
       }
     }
 
+    // Special tiles created in this step transform IMMEDIATELY (never wait for gravity/rebuild)
+    const spawnedKeys = new Set<string>();
+    for (const sp of step.spawnedSpecials) {
+      const spKey = posKeyStr(sp.r, sp.c);
+      spawnedKeys.add(spKey);
+      let targetNode = this.views[sp.r] ? this.views[sp.r][sp.c] : null;
+      if (!targetNode || !targetNode.isValid) {
+        targetNode = this.createFruitNode(sp.fruit, sp.r, sp.c);
+        if (this.views[sp.r]) this.views[sp.r][sp.c] = targetNode;
+      }
+      this.applySpecialDeco(targetNode, sp.kind, sp.fruit);
+      Tween.stopAllByTarget(targetNode);
+      targetNode.setScale(1.26, 1.26, 1);
+      tween(targetNode).to(0.18, { scale: new Vec3(1, 1, 1) }, { easing: 'backOut' }).start();
+      const lp = this.cellLocal(sp.r, sp.c);
+      const sk = sp.kind;
+      this.spawnShockRingSprite(lp.x, lp.y, sk === 'mega' ? hex('#FF9F1C') : sk === 'ultra' ? hex('#FFB52E') : hex('#FFD84D'), sk === 'mega' ? 3.0 : sk === 'ultra' ? 2.5 : 2.1, 0.38, 0);
+      this.burstParticles(lp.x, lp.y, sk === 'mega' ? 12 : 8, ['#FFD84D', '#FFF8D8', '#FFFFFF'], this.cellSize * 1.5, true);
+      const labelTxt = sk === 'mega' ? 'Lv3 顶级棋子！' : sk === 'ultra' ? 'Lv2 果力棋子!' : 'Lv1 果力棋子';
+      this.spawnBouncyScore(labelTxt, lp.x, lp.y + this.cellSize * 0.7, sk !== 'power');
+      if (sk === 'mega' && !this.lv3HintShown) {
+        this.lv3HintShown = true;
+        showToast(this.app, 'Lv3 顶级果力！凑 3 连或与特效对换可引爆大片');
+      }
+      this.app.sound.play('star', 0.85, 60);
+    }
+
     let maxDelay = 0;
     const startCollected = { ...this.runningCollected };
     for (const item of step.cleared) {
       const key = posKeyStr(item.r, item.c);
+      if (spawnedKeys.has(key)) continue;
       const delay = delayMap.get(key) || 0;
       maxDelay = Math.max(maxDelay, delay);
       const n = this.views[item.r][item.c];
@@ -2329,21 +2903,6 @@ export class GameView {
         if (this.destroyed) return;
         this.burstSingleFruit(n, lp.x, lp.y, item.fruit, item.byPower, clearedLen);
       });
-    }
-
-    // Special tiles created in this step and light up with halo & badge!
-    for (const sp of step.spawnedSpecials) {
-      const targetNode = this.views[sp.r] ? this.views[sp.r][sp.c] : null;
-      if (targetNode && targetNode.isValid) {
-        this.applySpecialDeco(targetNode, sp.kind, sp.fruit);
-        const lp = this.cellLocal(sp.r, sp.c);
-        const sk = sp.kind;
-        this.spawnShockRingSprite(lp.x, lp.y, sk === 'mega' ? hex('#FF9F1C') : sk === 'ultra' ? hex('#FFB52E') : hex('#FFD84D'), sk === 'mega' ? 3.0 : sk === 'ultra' ? 2.5 : 2.1, 0.46, 0.1);
-        this.burstParticles(lp.x, lp.y, sk === 'mega' ? 22 : 12, ['#FFD84D', '#FFF8D8', '#FFFFFF'], this.cellSize * 1.6, true);
-        const labelTxt = sk === 'mega' ? 'Lv3 顶级棋子！' : sk === 'ultra' ? 'Lv2 果力棋子!' : 'Lv1 果力棋子';
-        this.spawnBouncyScore(labelTxt, lp.x, lp.y + this.cellSize * 0.7, sk !== 'power');
-        this.app.sound.play('star', 0.85, 60);
-      }
     }
 
     // Schedule fly-to-goal mini icons for active goals
@@ -2377,12 +2936,18 @@ export class GameView {
     const cx = sx / clearedLen;
     const cy = sy / clearedLen;
 
+    // P1-3: 消除水果透明充能果力罐
+    this.addJuiceCharge(clearedLen);
+
     // Floating score text with elastic pop
     this.spawnBouncyScore(`+${step.scoreGained}`, cx, cy + 12, step.index >= 1 || step.powers.length > 0);
 
     if (step.powers.length === 0) {
       // 连消音阶爬升：cascade index 越高音调越高；同时带轻触感反馈。
       this.app.sound.playMatch(step.index, 'match3');
+      if (clearedLen >= 4 || step.index >= 1) {
+        this.vfx.shake(step.index >= 1 ? 2.6 : 1.5, 0.12);
+      }
     } else {
       this.app.sound.play('pop', 0.75, 40);
     }
@@ -2407,52 +2972,60 @@ export class GameView {
   private burstSingleFruit(n: Node | null, x: number, y: number, fruit: FruitType, byPower: boolean, clearedLen: number): void {
     const meta = FRUIT_META[fruit] || FRUIT_META.watermelon;
     const palette: Record<string, string[]> = {
-      watermelon: ['#FF5B6E', '#FF8FA3', '#3FAE5A', '#FFD0D6'],
-      banana: ['#FFD84D', '#FFF08A', '#F2B529', '#FFFBE0'],
-      apple: ['#FFC247', '#FFE08A', '#5DBB63', '#FFF1C4'],
-      starfruit: ['#B9D94E', '#E5F79A', '#9ACB3B', '#F6FFC8'],
+      watermelon: ['#FF4F6A', '#FF8FA3', '#3FAE5A', '#FFE3E8'],
+      banana: ['#FFD84D', '#FFF199', '#F2A91D', '#FFFCE6'],
+      apple: ['#FF5A36', '#FFA07A', '#5DBB63', '#FFE8D6'],
+      starfruit: ['#B4E03E', '#E8FA9C', '#8BC31F', '#F7FFD1'],
+      cherry: ['#D91E43', '#FF6B8B', '#8E0F28', '#FFD6DF'],
+      lemon: ['#FFE033', '#FFF599', '#C8E62E', '#FFFCE0'],
     };
     const colors = palette[fruit] || ['#FFD84D', '#FFFFFF'];
+    const glowFrame = this.app.frames['burst_glow'] || this.app.frames['dot'] || null;
 
-    // 1) Under-glow on board tile BEHIND fruit (splatLayer), so fruit & beams on top stay vivid
-    const flash = makeSprite(this.splatLayer, this.app.frames['burst_glow'] || this.app.frames['dot'] || null, x, y, this.cellSize * 1.25, this.cellSize * 1.25, 'PopBackGlow');
-    flash.color = meta.color;
-    const fop = flash.node.addComponent(UIOpacity);
-    tween(flash.node).to(0.22, { scale: new Vec3(1.35, 1.35, 1) }).call(() => {
-      if (flash.node.isValid) flash.node.destroy();
+    // 1) Tinted under-glow bloom on splatLayer behind fruits (restrained opacity to keep fruit silhouettes crisp)
+    const fxGlow = this.acquireFxSprite('glow', this.splatLayer, glowFrame, x, y, this.cellSize * 1.34, this.cellSize * 1.34, meta.color, 160, 'PopBackGlow');
+    fxGlow.node.setScale(0.55, 0.55, 1);
+    tween(fxGlow.node).to(0.24, { scale: new Vec3(1.42, 1.42, 1) }, { easing: 'quadOut' }).call(() => {
+      this.releaseFxSprite('glow', fxGlow.node, 40);
     }).start();
-    tween(fop).to(0.22, { opacity: 0 }).start();
+    tween(fxGlow.op).to(0.24, { opacity: 0 }).start();
 
-    // 2) Juice ripple ring (crisp rim-only ripple per fruit)
-    this.drawExpandingRing(x, y, this.cellSize * (byPower ? 0.85 : 0.68), meta.color, true);
+    // 2) Crisp white-hot impact core flash (gives juicy glassy pop punch)
+    const fxCore = this.acquireFxSprite('glow', this.fxBoardLayer, glowFrame, x, y, this.cellSize * 0.96, this.cellSize * 0.96, hex('#FFFFFF'), 235, 'PopCore');
+    fxCore.node.setScale(0.45, 0.45, 1);
+    tween(fxCore.node).to(0.11, { scale: new Vec3(1.55, 1.55, 1) }, { easing: 'quadOut' }).call(() => {
+      this.releaseFxSprite('glow', fxCore.node, 40);
+    }).start();
+    tween(fxCore.op).to(0.11, { opacity: 0 }).start();
 
-    // 3) Juice splat stain on board behind fruits
-    if (clearedLen <= 32 || byPower) {
+    // 3) Crisp juice ripple ring
+    this.drawExpandingRing(x, y, this.cellSize * (byPower ? 0.92 : 0.74), meta.color, true);
+
+    // 4) Juice splat stain on board behind fruits
+    if (clearedLen <= 28 || byPower) {
       this.spawnJuiceSplat(x, y, meta.color);
     }
 
-    // 4) Parabolic juice droplets + rotating star glints
-    const dropsPerCell = clearedLen <= 6 ? 6 : clearedLen <= 16 ? 4 : clearedLen <= 30 ? 3 : 2;
+    // 5) 360° juicy splash droplets (glob + mist) + rotating star flare
+    const dropsPerCell = clearedLen <= 6 ? 6 : clearedLen <= 16 ? 4 : clearedLen <= 30 ? 2 : 1;
     this.spawnParabolaDrops(x, y, colors, dropsPerCell);
-    // VfxManager 对象池果汁光斑（连消时不产生大量临时节点 GC）
-    this.vfx.spawnJuiceBurst(x, y, meta.color, clearedLen <= 6 ? 4 : clearedLen <= 16 ? 2 : 1, this.cellSize * 1.3);
+    this.vfx.spawnJuiceBurst(x, y, meta.color, clearedLen <= 6 ? 4 : clearedLen <= 16 ? 2 : 1, this.cellSize * 1.35);
 
-    // 5) Fruit pop: squash & leap then burst outward (never just shrink to nothing)
+    // 6) Snappy squash -> pop-expand -> vanish fruit animation
     if (n && n.isValid) {
-      const dx = x * 0.06;
       const op = n.getComponent(UIOpacity) || n.addComponent(UIOpacity);
       Tween.stopAllByTarget(n);
-      // Pop cleanly in ~0.13s so translucent giant ghosts never fog up lasers & blades
+      Tween.stopAllByTarget(op);
       tween(n)
-        .to(0.05, { scale: new Vec3(1.2, 1.2, 1), position: new Vec3(x, y + 8, 0) }, { easing: 'quadOut' })
-        .to(0.08, { scale: new Vec3(1.3, 1.3, 1), position: new Vec3(x + dx, y + 14, 0) })
+        .to(0.04, { scale: new Vec3(1.28, 0.82, 1), position: new Vec3(x, y - 3, 0) }, { easing: 'quadOut' })
+        .to(0.085, { scale: new Vec3(1.38, 1.38, 1), position: new Vec3(x, y + 10, 0) }, { easing: 'quadOut' })
         .call(() => {
           this.nodeFruit.delete(n);
           this.viewSpecialKinds.delete(n);
           if (n.isValid) n.destroy();
         })
         .start();
-      tween(op).delay(0.04).to(0.085, { opacity: 0 }).start();
+      tween(op).delay(0.035).to(0.085, { opacity: 0 }).start();
     }
     this.app.sound.play('pop', 0.55, 16);
   }
@@ -2460,40 +3033,45 @@ export class GameView {
   private spawnParabolaDrops(x: number, y: number, colors: string[], count: number): void {
     const frame = this.app.frames['dot'] || null;
     for (let i = 0; i < count; i++) {
-      const ang = -Math.PI * 0.95 + (i / Math.max(1, count - 1)) * Math.PI * 0.9 + (Math.random() - 0.5) * 0.4;
-      const speed = 55 + Math.random() * 95;
-      const dx = Math.cos(ang) * speed * 1.25;
-      const peakLift = 26 + Math.random() * 34;
-      const size = 13 + Math.random() * 13;
-      const p = makeSprite(this.fxBoardLayer, frame, x, y, size, size, 'JuiceDrop');
-      p.color = hex(colors[i % colors.length]);
-      const op = p.node.addComponent(UIOpacity);
-      const endX = x + dx;
-      const midX = x + dx * 0.45;
-      tween(p.node)
-        .to(0.12, { position: new Vec3(midX, y + peakLift, 0), scale: new Vec3(1.1, 1.1, 1) }, { easing: 'quadOut' })
-        .to(0.26, { position: new Vec3(endX, y - 78, 0), scale: new Vec3(0.4, 0.4, 1) }, { easing: 'quadIn' })
+      // Full 360° radial spread with slight jitter so juice bursts outward symmetrically
+      const ang = (Math.PI * 2 * i) / Math.max(1, count) + (Math.random() - 0.5) * 0.55;
+      const isBig = i % 2 === 0;
+      const speed = isBig ? 64 + Math.random() * 68 : 42 + Math.random() * 58;
+      const dx = Math.cos(ang) * speed;
+      const vy = Math.sin(ang) * speed * 0.65 + 32;
+      const size = isBig ? 14 + Math.random() * 10 : 8 + Math.random() * 6;
+      const fx = this.acquireFxSprite('drop', this.fxBoardLayer, frame, x, y, size, size, hex(colors[i % colors.length]), 255, 'JuiceDrop');
+      const midX = x + dx * 0.5;
+      const endX = x + dx * 1.15;
+      const endY = y + vy * 0.25 - 66 - Math.random() * 24;
+      tween(fx.node)
+        .to(0.11, { position: new Vec3(midX, y + vy, 0), scale: new Vec3(isBig ? 1.15 : 0.95, isBig ? 1.15 : 0.95, 1) }, { easing: 'quadOut' })
+        .to(0.24, { position: new Vec3(endX, endY, 0), scale: new Vec3(0.3, 0.3, 1) }, { easing: 'quadIn' })
         .call(() => {
-          Tween.stopAllByTarget(op);
-          if (p.node.isValid) p.node.destroy();
+          this.releaseFxSprite('drop', fx.node, 72);
         })
         .start();
-      tween(op).delay(0.26).to(0.12, { opacity: 0 }).start();
+      tween(fx.op).delay(0.22).to(0.13, { opacity: 0 }).start();
     }
-    // Star glints
-    const starCount = Math.min(3, Math.max(1, Math.floor(count / 2)));
+    // Crisp rotating star flare(s)
+    const starCount = count >= 4 ? 2 : 1;
     const starFrame = this.app.frames['star'] || null;
     for (let s = 0; s < starCount; s++) {
-      const sx = (Math.random() - 0.5) * this.cellSize * 1.5;
-      const sy = 20 + Math.random() * 50;
-      const st = makeSprite(this.fxBoardLayer, starFrame, x, y, 22, 22, 'Glint');
-      st.color = hex('#FFF59A');
-      const op = st.node.addComponent(UIOpacity);
-      tween(st.node).to(0.38, { position: new Vec3(x + sx, y + sy, 0), scale: new Vec3(0.2, 0.2, 1), angle: 180 }, { easing: 'quadOut' }).call(() => {
-        Tween.stopAllByTarget(op);
-        if (st.node.isValid) st.node.destroy();
-      }).start();
-      tween(op).delay(0.2).to(0.18, { opacity: 0 }).start();
+      const ang = s === 0 ? Math.random() * Math.PI * 2 : (Math.random() - 0.5) * Math.PI * 2;
+      const dist = s === 0 ? this.cellSize * 0.32 : this.cellSize * 0.72;
+      const sx = Math.cos(ang) * dist;
+      const sy = Math.sin(ang) * dist + 14;
+      const sz = s === 0 ? 28 : 20;
+      const fx = this.acquireFxSprite('glint', this.fxBoardLayer, starFrame, x, y, sz, sz, hex(s === 0 ? '#FFFFFF' : '#FFF3A1'), 255, 'Glint');
+      fx.node.setScale(0.35, 0.35, 1);
+      tween(fx.node)
+        .to(0.12, { scale: new Vec3(1.15, 1.15, 1), angle: 90 }, { easing: 'quadOut' })
+        .to(0.22, { position: new Vec3(x + sx, y + sy, 0), scale: new Vec3(0.2, 0.2, 1), angle: 210 }, { easing: 'quadOut' })
+        .call(() => {
+          this.releaseFxSprite('glint', fx.node, 48);
+        })
+        .start();
+      tween(fx.op).delay(0.16).to(0.18, { opacity: 0 }).start();
     }
   }
 
@@ -2546,6 +3124,17 @@ export class GameView {
   }
 
   private spawnJuiceSplat(x: number, y: number, color: Color): void {
+    const splatFrame = this.app.frames['juice_splat'] || null;
+    if (splatFrame) {
+      const fx = this.acquireFxSprite('splat', this.splatLayer, splatFrame, x, y, this.cellSize * 1.08, this.cellSize * 1.08, color, 85, 'JuiceSplat');
+      fx.node.angle = ((x * 13 + y * 29) % 360 + 360) % 360;
+      fx.node.setScale(0.4, 0.4, 1);
+      tween(fx.node).to(0.42, { scale: new Vec3(1.12, 1.12, 1) }, { easing: 'quadOut' }).call(() => {
+        this.releaseFxSprite('splat', fx.node, 36);
+      }).start();
+      tween(fx.op).delay(0.14).to(0.28, { opacity: 0 }).start();
+      return;
+    }
     const n = makeNode('JuiceSplat', this.splatLayer, x, y, this.cellSize, this.cellSize);
     const g = addG(n);
     const c1 = new Color(color.r, color.g, color.b, 62);
@@ -2720,11 +3309,19 @@ export class GameView {
   // ---------------------------------------------------------------------------
 
   private showHintPulse(manual = false): void {
-    const mv = this.engine.findBestMove();
+    const lowMoves = this.engine.movesLeft <= 5;
+    const mv = this.engine.findBestMove(undefined, lowMoves);
     if (!mv) return;
     this.drawHintRing([mv.a, mv.b]);
     if (manual) {
-      showToast(this.app, mv.maxGroup >= 4 ? '试试这一步，可以触发四消果力！' : '提示：交换发光的两格可以消除');
+      const msg = mv.maxGroup >= 12
+        ? '发现强力特效组合！快交换翻盘吧！'
+        : mv.maxGroup >= 4
+          ? '试试这一步，可以触发四消果力！'
+          : lowMoves
+            ? '残局推荐：交换发光两格稳步破局'
+            : '提示：交换发光的两格可以消除';
+      showToast(this.app, msg);
     }
     // Auto fade hint after 3.2s
     this.wait(3.2).then(() => {
@@ -2952,72 +3549,148 @@ export class GameView {
   // ---------------------------------------------------------------------------
 
 
+  private buildVictoryBonusHost(): VictoryBonusHost {
+    const tierToKind = (tier: SpecialTier): SpecialKind =>
+      tier === 'mega' ? 'mega' : tier === 'super' ? 'ultra' : 'power';
+    const kindToTier = (kind: SpecialKind): SpecialTier | null =>
+      kind === 'mega' ? 'mega' : kind === 'ultra' ? 'super' : kind === 'power' ? 'power' : null;
+    const tierColor = (tier: SpecialTier): string =>
+      tier === 'mega' ? '#FF66C4' : tier === 'super' ? '#66E3FF' : '#FFE066';
+
+    return {
+      getMovesLeft: () => this.engine.movesLeft,
+      decrementMovesLeft: () => {
+        if (this.engine.movesLeft > 0) this.engine.movesLeft -= 1;
+        this.movesLabel.string = String(this.engine.movesLeft);
+      },
+      addScore: (delta: number) => {
+        this.engine.baseScore += delta;
+        this.engine.score = this.engine.baseScore;
+        this.scoreLabel.string = String(this.engine.score);
+        this.drawStarBar(this.engine.score);
+      },
+      getScore: () => this.engine.score,
+      getStarThresholds: () => ({
+        star1: Math.round(this.level.star2 * 0.45),
+        star2: this.level.star2,
+        star3: this.level.star3,
+      }),
+      setInputLocked: (locked: boolean) => {
+        this.inputLocked = locked;
+      },
+      setBonusSpeed: (multiplier: number) => {
+        this.bonusSpeedMultiplier = multiplier;
+      },
+      getNormalConvertibleCells: (): GridCoord[] => {
+        const list: GridCoord[] = [];
+        for (let r = 0; r < this.level.rows; r++) {
+          for (let c = 0; c < this.level.cols; c++) {
+            if (!this.engine.grid[r]?.[c]) continue;
+            if (this.engine.specials[r]?.[c] !== 'none') continue;
+            if (this.engine.frozen[r]?.[c]) continue;
+            if (this.engine.obstacles[r]?.[c] && this.engine.obstacles[r][c] !== 'none') continue;
+            list.push({ r, c });
+          }
+        }
+        return list;
+      },
+      getAllSpecialCells: (): SpecialCellInfo[] => {
+        const list: SpecialCellInfo[] = [];
+        for (let r = 0; r < this.level.rows; r++) {
+          for (let c = 0; c < this.level.cols; c++) {
+            if (!this.engine.grid[r]?.[c]) continue;
+            const t = kindToTier(this.engine.specials[r]?.[c] || 'none');
+            if (t) list.push({ r, c, tier: t });
+          }
+        }
+        return list;
+      },
+      setCellSpecial: (r: number, c: number, tier: SpecialTier) => {
+        this.engine.setSpecialAt(r, c, tierToKind(tier));
+        this.syncSpecialDecoAt(r, c);
+      },
+      playAscendFx: (r: number, c: number, tier: SpecialTier) => {
+        const lp = this.cellLocal(r, c);
+        this.spawnShockRingSprite(lp.x, lp.y, hex(tierColor(tier)), tier === 'mega' ? 2.4 : 1.8, 0.35, 0);
+        const node = this.views[r]?.[c];
+        if (node && node.isValid) {
+          Tween.stopAllByTarget(node);
+          tween(node)
+            .to(0.08, { scale: new Vec3(1.22, 1.22, 1) }, { easing: 'backOut' })
+            .to(0.12, { scale: new Vec3(1, 1, 1) })
+            .start();
+        }
+        this.app.sound.play('star', 0.45, 40);
+      },
+      triggerSpecialAndSettle: async (r: number, c: number, _speedMultiplier: number) => {
+        const out = this.engine.detonateSpecialForBonus(r, c);
+        if (!out.valid || out.steps.length === 0) return;
+        this.lastMovePowers = out.powers;
+        await this.animateStepsList(out.steps);
+        if (this.destroyed) return;
+        this.scoreLabel.string = String(this.engine.score);
+        this.drawStarBar(this.engine.score);
+      },
+      getNormalFruitNodes: (): Node[] => {
+        const nodes: Node[] = [];
+        for (let r = 0; r < this.level.rows; r++) {
+          for (let c = 0; c < this.level.cols; c++) {
+            const n = this.views[r]?.[c];
+            if (n && n.isValid && this.engine.specials[r]?.[c] === 'none') {
+              nodes.push(n);
+            }
+          }
+        }
+        return nodes;
+      },
+      spawnIntroRing: (node: Node, radius: number, hexColor: string) => {
+        if (!node || !node.isValid) return;
+        const pos = node.position;
+        this.spawnShockRingSprite(pos.x, pos.y, hex(hexColor), Math.max(1.2, radius / 42), 0.38, 0);
+      },
+      showVictoryPanel: (finalScore: number, stars: 1 | 2 | 3) => {
+        if (this.destroyed) return;
+        this.engine.score = finalScore;
+        this.engine.stars = stars;
+        const s3 = this.level.star3;
+        if (this.engine.bestSingleMoveScore >= 0.8 * s3 || finalScore >= 3.0 * s3) this.bestTier = Math.max(this.bestTier, 3);
+        else if (this.engine.bestSingleMoveScore >= 0.5 * s3 || finalScore >= 2.0 * s3) this.bestTier = Math.max(this.bestTier, 2);
+        else if (this.engine.bestSingleMoveScore >= 0.25 * s3 || finalScore >= 1.5 * s3) this.bestTier = Math.max(this.bestTier, 1);
+
+        if (this.guideStarted) {
+          this.app.save.data.tutorialDone[String(this.level.id)] = true;
+        }
+        this.app.save.recordWin(this.level.id, stars, finalScore, this.bestTier);
+        this.app.save.persist();
+        this.app.dda.onLevelWin(this.level.id);
+
+        this.movesLabel.string = String(this.engine.movesLeft);
+        this.scoreLabel.string = String(finalScore);
+        this.drawStarBar(finalScore);
+        this.winStage = 'beforeShowWinModal';
+        this.showWinModal();
+        this.winStage = 'afterShowWinModal';
+      },
+      waitSeconds: (sec: number) => this.wait(sec),
+    };
+  }
+
   private async handleWin(): Promise<void> {
     this.winStage = 'handleWin_start';
     this.inputLocked = true;
     this.app.sound.play('win', 0.95);
 
-    // Star / tier evaluation with final score including remaining-moves bonus.
-    const s3 = this.level.star3;
-    if (this.engine.bestSingleMoveScore >= 0.8 * s3 || this.engine.score >= 3.0 * s3) this.bestTier = Math.max(this.bestTier, 3);
-    else if (this.engine.bestSingleMoveScore >= 0.5 * s3 || this.engine.score >= 2.0 * s3) this.bestTier = Math.max(this.bestTier, 2);
-    else if (this.engine.bestSingleMoveScore >= 0.25 * s3 || this.engine.score >= 1.5 * s3) this.bestTier = Math.max(this.bestTier, 1);
+    // 清空 engine 预估的 remainingBonus，避免与 VictoryBonusController 逐个点化+300分重复计分
+    const preMoves = this.engine.movesLeft;
+    this.engine.remainingBonus = preMoves * 300;
+    this.engine.score = this.engine.baseScore;
 
-    if (this.guideStarted) {
-      this.app.save.data.tutorialDone[String(this.level.id)] = true;
+    if (preMoves > 0) {
+      this.showBannerPill('目标达成！2.6× 自动加速结算中', PAL.gold, hex('#C9821B'), 'skin_green');
     }
-    this.app.save.recordWin(this.level.id, this.engine.stars, this.engine.score, this.bestTier);
-    this.app.save.persist();
-    this.app.dda.onLevelWin(this.level.id);
-
-    // Remaining-moves bonus celebration ("剩余步数狂欢"): stars fly to score card, moves count down, score climbs.
-    this.winStage = 'afterSave';
-    const rem = this.engine.movesLeft;
-    if (rem > 0) {
-      this.winStage = 'beforeBonusLoop';
-      this.showBannerPill('目标达成！剩余步数狂欢', PAL.gold, hex('#C9821B'), 'skin_green');
-      const pops = Math.min(rem, 12);
-      const startScore = this.engine.baseScore;
-      const endScore = this.engine.score;
-      for (let i = 0; i < pops; i++) {
-        const rrPick = Math.floor(Math.random() * this.level.rows);
-        const ccPick = Math.floor(Math.random() * this.level.cols);
-        const boardLocal = this.cellLocal(rrPick, ccPick);
-        const worldStart = this.boardRoot.getComponent(UITransform)!.convertToWorldSpaceAR(boardLocal);
-        const rootUt = this.root.getComponent(UITransform)!;
-        const startLocal = rootUt.convertToNodeSpaceAR(worldStart);
-        const endLocal = new Vec3(-184, 432, 0); // fly to branch star bar
-
-        const starSp = makeSprite(this.root, this.app.frames['star_gold'] || null, startLocal.x, startLocal.y, 46, 46, 'BonusStar');
-        const n = starSp.node;
-        n.setScale(0.2, 0.2, 1);
-        tween(n)
-          .delay(i * 0.055)
-          .to(0.1, { scale: new Vec3(1.15, 1.15, 1) }, { easing: 'backOut' })
-          .to(0.34, { position: new Vec3(endLocal.x, endLocal.y, 0), scale: new Vec3(0.6, 0.6, 1) }, { easing: 'quadIn' })
-          .call(() => {
-            if (n.isValid) n.destroy();
-            const frac = (i + 1) / pops;
-            this.scoreLabel.string = String(Math.round(startScore + (endScore - startScore) * frac));
-            this.movesLabel.string = String(Math.max(0, Math.round(rem * (1 - frac))));
-            this.drawStarBar(Math.round(startScore + (endScore - startScore) * frac));
-            this.app.sound.play('pop', 0.5, 35);
-          })
-          .start();
-      }
-      const bonusDur = 0.16 + pops * 0.055 + 0.38;
-      this.winStage = 'beforeBonusWait_rem_' + rem;
-      await this.wait(bonusDur + 0.25);
-      this.winStage = 'afterBonusWait';
-      if (this.destroyed) { this.winStage = 'destroyedAfterWait'; return; }
-    }
-
-    this.movesLabel.string = String(this.engine.movesLeft);
-    this.scoreLabel.string = String(this.engine.score);
-    this.drawStarBar(this.engine.score);
-    this.winStage = 'beforeShowWinModal';
-    this.showWinModal();
-    this.winStage = 'afterShowWinModal';
+    this.winStage = 'beforeBonusLoop';
+    await this.victoryBonus.runVictoryBonusSequence(this.buildVictoryBonusHost());
+    this.winStage = 'afterBonusWait';
   }
 
   private handleLose(): void {

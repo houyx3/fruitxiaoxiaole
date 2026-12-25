@@ -176,10 +176,7 @@ export function getLevelConfig(id: number): LevelConfig {
     goals: calibrated ? calibrated.goals : base.goals,
     star2: calibrated ? calibrated.star2 : base.star2,
     star3: calibrated ? calibrated.star3 : base.star3,
-    initialSpecials: cid === 6 ? [
-      { r: 2, c: 2, fruit: 'lemon', kind: 'power' },
-      { r: 2, c: 3, fruit: 'lemon', kind: 'power' },
-    ] : undefined,
+    initialSpecials: undefined,
     tip: hz.hazard === 'none'
       ? cid <= 10 ? '本关只有西瓜、香蕉、苹果，四消出棋子、3 个连线才引爆！' : hz.chapterName + ' · 收集目标水果过关！'
       : `${hzTitle}：${hz.hazardDesc}`,
@@ -208,7 +205,7 @@ export function getLevelConfig(id: number): LevelConfig {
     chapterName: hz.chapterName,
     hazardDesc: hz.hazardDesc,
     initialObstacles,
-    unlockFruit: cid === 6 ? 'lemon' : cid === 11 ? 'starfruit' : cid === 20 ? 'cherry' : undefined,
+    unlockFruit: cid === 11 ? 'starfruit' : cid === 20 ? 'cherry' : undefined,
   };
 
   configCache.set(cid, cfg);
@@ -223,19 +220,6 @@ export function getLevelById(id: number): LevelConfig | undefined {
 export const LEVELS: LevelConfig[] = Array.from({ length: 20 }, (_, i) => getLevelConfig(i + 1));
 
 export function buildGuideSteps(levelId: number): GuideStep[] {
-  if (levelId === 6) {
-    return [
-      {
-        kind: 'dialog', mascot: 'lemon', title: '全新 6×6 模式与柠檬烈阳闪！',
-        text: '欢迎来到 6×6 精英指引关！这里解锁了【柠檬烈阳闪】与【石块/藤蔓障碍】！\n柠檬连消可发射十字冲波破除障碍！', button: '开始学习！',
-      },
-      {
-        kind: 'swap', mascot: 'lemon', text: '滑动提示位置，触发柠檬 3 级全屏大招破除障碍！',
-        a: { r: 2, c: 2 }, b: { r: 2, c: 3 }, expectFruit: 'lemon', expectSpecialTrigger: 'combo-same',
-      },
-      { kind: 'free', mascot: 'lemon', text: '太棒了！自由清理剩余障碍与目标吧！' },
-    ];
-  }
   if (levelId > 3) return [];
   const d = BOARDS_DATA[levelId];
   if (levelId === 1) {
@@ -308,4 +292,119 @@ export function buildGuideSteps(levelId: number): GuideStep[] {
     },
     { kind: 'free', mascot: 'apple', text: '' },
   ];
+}
+
+export const SHOWCASE_MAX_LEVEL = 1000;
+
+export interface ShowcaseHazardSpec {
+  type: import('./hazardSystem').HazardType;
+  label: string;
+  hp: number;
+  initialCount: number;
+  maxCount: number;
+  spreadPerTurn: number;
+}
+
+export interface ShowcaseLevelInput {
+  id: number;
+  chapter: number;
+  pos: number;
+  chapterName: string;
+  rows: number;
+  cols: number;
+  fruitKinds?: number;
+  moves: number;
+  goalPrimary: number;
+  isGuideLevel: boolean;
+  newHazard: string | null;
+  newHazardLabel: string | null;
+  guideText: string | null;
+  hazards?: ShowcaseHazardSpec[];
+  scoreStar1?: number;
+  scoreStar2?: number;
+  scoreStar3?: number;
+}
+
+/** 将 levelShowcase1000.json 的条目转换为可直接运行的 LevelConfig（含 15 种统一障碍摆放） */
+export function getShowcaseLevelConfig(entry: ShowcaseLevelInput): LevelConfig {
+  const allFruits: PlayFruit[] = ['watermelon', 'banana', 'apple', 'starfruit', 'cherry', 'lemon'];
+  const fk = Math.max(3, Math.min(allFruits.length, entry.fruitKinds ?? (entry.chapter <= 1 ? 4 : 5)));
+  const pool = allFruits.slice(0, fk);
+  const goalFruit = pool[(entry.id * 3) % pool.length];
+  const star2 = entry.scoreStar2 ?? Math.max(2000, entry.goalPrimary * 210);
+  const star3 = entry.scoreStar3 ?? Math.max(3200, Math.round(star2 * 1.35));
+
+  const unifiedHazards: import('./hazardSystem').HazardCellState[] = [];
+  let windConfig: import('./hazardSystem').WindEventConfig | undefined = undefined;
+  const occupied = new Set<string>();
+  let seed = 90000 + entry.id * 131;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  for (const spec of entry.hazards || []) {
+    if (spec.type === 'wind') {
+      windConfig = {
+        intervalTurns: 4,
+        shiftCells: 1,
+        countdown: 3,
+        nextAxis: 'row',
+        nextIndex: Math.floor(entry.rows / 2),
+        nextDir: 1,
+      };
+      continue;
+    }
+    const targetCount = Math.min(spec.initialCount || 0, Math.floor(entry.rows * entry.cols * 0.25));
+    let placed = 0;
+    for (let attempt = 0; attempt < 200 && placed < targetCount; attempt++) {
+      const r = Math.floor(nextRand() * entry.rows);
+      const c = Math.floor(nextRand() * entry.cols);
+      const key = `${r},${c}`;
+      if (occupied.has(key)) continue;
+      occupied.add(key);
+      unifiedHazards.push({
+        r,
+        c,
+        type: spec.type,
+        hp: spec.hp || 1,
+        idleTurns: 0,
+        countdown: spec.type === 'timer_bomb_fruit' ? 10 : undefined,
+      });
+      placed++;
+    }
+  }
+
+  return {
+    id: entry.id,
+    name: `第 ${entry.chapter} 篇 · ${entry.chapterName} (${entry.id})`,
+    rows: entry.rows,
+    cols: entry.cols,
+    fruits: pool,
+    moves: entry.moves,
+    goals: [{ fruit: goalFruit, count: entry.goalPrimary }],
+    star2,
+    star3,
+    initialSpecials: undefined,
+    tip: entry.isGuideLevel && entry.guideText
+      ? `新困难「${entry.newHazardLabel || ''}」：${entry.guideText}`
+      : `第 ${entry.chapter} 篇 · ${entry.chapterName}（${entry.rows}×${entry.cols}）`,
+    powerIntro: {
+      fruit: goalFruit,
+      title: entry.chapterName,
+      line1: '4 消生成 Lv1 · L/T 形 Lv2 · 直线 5 连 Lv3',
+      line2: '达标后自动 2.6× 加速引爆结算',
+    },
+    initialGrid: [],
+    spawnSeed: 302600 + entry.id * 41,
+    goalSpawnBoost: 1.08,
+    hazard: 'none',
+    chapterName: `第 ${entry.chapter} 篇 · ${entry.chapterName}`,
+    unifiedHazards,
+    windConfig,
+    isGuideLevel: entry.isGuideLevel,
+    newHazard: entry.newHazard,
+    newHazardLabel: entry.newHazardLabel,
+    guideText: entry.guideText,
+  };
 }

@@ -385,7 +385,8 @@ test('Typhoon row shift carries frozen ice marks along with their fruit (no orph
 test('Level configs, obstacles filtering, rock gravity invariance, and Lv3 full-screen double waves', () => {
   const lvl6 = getLevelConfig(6);
   assert(lvl6.rows === 6 && lvl6.cols === 6, 'Lvl 6 is 6x6');
-  assert(buildGuideSteps(6) && buildGuideSteps(6).length > 0, 'Lvl 6 guide steps non-empty');
+  assert(!lvl6.initialSpecials, 'Lvl 6 has no preset initialSpecials');
+  assert(Array.isArray(buildGuideSteps(6)) && buildGuideSteps(6).length === 0, 'Lvl 6 legacy guide steps removed');
 
   const lvl15 = getLevelConfig(15);
   assert(lvl15.rows === 10 && lvl15.cols === 10, 'Lvl 15 is 10x10');

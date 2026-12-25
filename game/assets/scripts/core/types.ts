@@ -18,7 +18,9 @@ export function samePos(a: Pos, b: Pos): boolean {
   return a.r === b.r && a.c === b.c;
 }
 
-export type HazardType = 'none' | 'typhoon' | 'rain' | 'hail' | 'lightning';
+export type WeatherHazardType = 'none' | 'typhoon' | 'rain' | 'hail' | 'lightning';
+/** @deprecated 请使用 WeatherHazardType，避免与 core/hazardSystem.ts 的 15 种障碍 HazardType 同名冲突。 */
+export type HazardType = WeatherHazardType;
 
 export type ObstacleType = 'none' | 'rock' | 'vine';
 
@@ -28,7 +30,7 @@ export interface GoalDef {
 }
 
 export interface HazardEvent {
-  type: HazardType;
+  type: WeatherHazardType;
   title: string;
   rows?: number[];
   cells?: Pos[];
@@ -57,13 +59,19 @@ export interface LevelConfig {
   initialObstacles?: ObstacleType[][];
   spawnSeed: number;
   goalSpawnBoost: number;
-  hazard?: HazardType;
+  hazard?: WeatherHazardType;
   hazardInterval?: number;
   hazardPower?: number;
   chapterName?: string;
   hazardDesc?: string;
   unlockFruit?: PlayFruit;
   initialSpecials?: { r: number; c: number; fruit: FruitType; kind: SpecialKind }[];
+  unifiedHazards?: import('./hazardSystem').HazardCellState[];
+  windConfig?: import('./hazardSystem').WindEventConfig;
+  isGuideLevel?: boolean;
+  newHazard?: string | null;
+  newHazardLabel?: string | null;
+  guideText?: string | null;
 }
 
 export interface MatchGroup {
@@ -91,6 +99,10 @@ export interface PowerEvent {
   source?: PowerTriggerSource;
   /** Set when triggered by two special tiles: 'same' (fruit-specific mega combo) or 'mix' (both fire together). */
   combo?: 'same' | 'mix';
+  /** True when two Lv3 ('mega') special tiles are combined together (triggers full-board clear & ultimate VFX). */
+  megaPair?: boolean;
+  /** Tier tag for high-level special combinations so VFX can differentiate Lv3+Lv2 vs Lv3+Lv3. */
+  comboTier?: 'l3_l2' | 'l3_l3';
 }
 
 export interface SpawnedSpecial {

@@ -7,6 +7,8 @@
     "skipLibCheck": true,
     "strict": false,
     "noEmit": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
     "baseUrl": ".",
     "paths": {
       "cc": [

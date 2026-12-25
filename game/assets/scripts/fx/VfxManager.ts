@@ -17,7 +17,7 @@ import {
  * 放到真实工程里后做了几处必要适配：
  * - 震屏基准点取构造时 boardRoot 的位置（当前棋盘托盘 y=34），避免在震屏中途又开始震屏时基准漂移；
  * - 所有节点/补间调用都有 isValid 守卫，GameView 销毁时不会残留定时器；
- * - hitStop 通过 globalThis.__vfxTimeScale 减速本工程的暂停安全计时器（GameView.update 会读取）。
+ * - hitStop 通过引用计数控制 globalThis.__vfxTimeScale，避免并发调用锁死倍速。
  */
 export class VfxManager {
   private burstPool = new NodePool();
@@ -25,6 +25,9 @@ export class VfxManager {
   private dimOpacity: UIOpacity;
   private readonly shakeBase: Vec3;
   private glowFrame: SpriteFrame | null;
+  private hitStopCount = 0;
+  private hitStopHandles: Array<ReturnType<typeof setTimeout>> = [];
+  private destroyed = false;
 
   constructor(
     private fxLayer: Node,
@@ -67,7 +70,7 @@ export class VfxManager {
 
   /** 三段式大招前奏：背景压暗 + 蓄力 */
   public playDimFocus(targetAlpha = 95, holdSec = 0.22): void {
-    if (!this.dimNode || !this.dimNode.isValid) return;
+    if (this.destroyed || !this.dimNode || !this.dimNode.isValid) return;
     Tween.stopAllByTarget(this.dimOpacity);
     this.dimNode.active = true;
     this.dimNode.setSiblingIndex(0);
@@ -85,20 +88,28 @@ export class VfxManager {
       .start();
   }
 
-  /** 画面短暂停顿（Hit-stop 顿帧），增强大招打击感。只减速本工程的暂停安全计时器。 */
+  /** 画面短暂停顿（Hit-stop 顿帧），增强大招打击感。使用引用计数避免并发调用锁死倍速。 */
   public hitStop(durationMs = 45, onResume?: () => void): void {
+    if (this.destroyed) return;
     const g = globalThis as any;
-    const prevScale = g.__vfxTimeScale ?? 1;
+    this.hitStopCount += 1;
     g.__vfxTimeScale = 0.1;
-    setTimeout(() => {
-      g.__vfxTimeScale = prevScale;
+    const handle = setTimeout(() => {
+      const idx = this.hitStopHandles.indexOf(handle);
+      if (idx >= 0) this.hitStopHandles.splice(idx, 1);
+      if (this.destroyed) return;
+      this.hitStopCount = Math.max(0, this.hitStopCount - 1);
+      if (this.hitStopCount === 0) {
+        g.__vfxTimeScale = 1;
+      }
       if (onResume) onResume();
     }, durationMs);
+    this.hitStopHandles.push(handle);
   }
 
   /** 带衰减的棋盘震屏（小消 1~2px，炸弹 4px，双特效 7px） */
   public shake(intensity = 5, duration = 0.22): void {
-    if (!this.boardRoot || !this.boardRoot.isValid) return;
+    if (this.destroyed || !this.boardRoot || !this.boardRoot.isValid) return;
     Tween.stopAllByTarget(this.boardRoot);
     const steps = 6;
     const stepTime = duration / steps;
@@ -118,9 +129,14 @@ export class VfxManager {
 
   /** 对象池喷溅果汁/光斑粒子 */
   public spawnJuiceBurst(localX: number, localY: number, color: Color, count = 8, radius = 90): void {
-    if (!this.fxLayer || !this.fxLayer.isValid) return;
+    if (this.destroyed || !this.fxLayer || !this.fxLayer.isValid) return;
     for (let i = 0; i < count; i++) {
       const n = this.burstPool.size() > 0 ? this.burstPool.get()! : this.createBurstNode();
+      if (!n || !n.isValid) continue;
+      Tween.stopAllByTarget(n);
+      const op = n.getComponent(UIOpacity)!;
+      Tween.stopAllByTarget(op);
+
       this.fxLayer.addChild(n);
       n.setPosition(localX, localY, 0);
       const s = 0.45 + Math.random() * 0.55;
@@ -128,7 +144,6 @@ export class VfxManager {
 
       const sp = n.getComponent(Sprite);
       if (sp) sp.color = color;
-      const op = n.getComponent(UIOpacity)!;
       op.opacity = 255;
 
       const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.4;
@@ -139,8 +154,10 @@ export class VfxManager {
       tween(n)
         .to(0.32 + Math.random() * 0.14, { position: new Vec3(tx, ty, 0), scale: new Vec3(0.1, 0.1, 1) }, { easing: 'quadOut' })
         .call(() => {
+          if (!n || !n.isValid) return;
           n.removeFromParent();
-          this.burstPool.put(n);
+          if (this.destroyed) n.destroy();
+          else this.burstPool.put(n);
         })
         .start();
 
@@ -174,6 +191,15 @@ export class VfxManager {
   }
 
   public destroy(): void {
+    this.destroyed = true;
+    for (const h of this.hitStopHandles) clearTimeout(h);
+    this.hitStopHandles = [];
+    this.hitStopCount = 0;
+    (globalThis as any).__vfxTimeScale = 1;
+    if (this.boardRoot && this.boardRoot.isValid) {
+      Tween.stopAllByTarget(this.boardRoot);
+      this.boardRoot.setPosition(this.shakeBase);
+    }
     if (this.dimNode && this.dimNode.isValid) {
       Tween.stopAllByTarget(this.dimOpacity);
       this.dimNode.destroy();

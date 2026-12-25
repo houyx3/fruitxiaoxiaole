@@ -1,7 +1,7 @@
 import {
-  AudioClip,
   Camera,
   Component,
+  Game,
   Node,
   ResolutionPolicy,
   SpriteFrame,
@@ -9,7 +9,9 @@ import {
   Vec3,
   _decorator,
   director,
+  game,
   resources,
+  sys,
   view,
 } from 'cc';
 import { SoundManager } from './SoundManager';
@@ -20,9 +22,9 @@ import type { FruitType } from './core/types';
 import { PAL } from './ui/Theme';
 import { HomeView } from './HomeView';
 import { GameView } from './GameView';
-import { LEVELS, getLevelConfig } from './core/levels';
+import { MAX_LEVEL, getLevelConfig, getShowcaseLevelConfig } from './core/levels';
+import type { ShowcaseLevelEntry } from './ui/HomeChapterShowcasePanel';
 import { findMatchGroups, Match3Engine } from './core/engine';
-import { SeededRng } from './core/rng';
 
 const { ccclass } = _decorator;
 
@@ -59,28 +61,57 @@ export class GameApp extends Component {
 
     this.save = new SaveManager();
     this.sound = new SoundManager(this.node, this.save);
-    this.dda = new DdaAndStreakManager();
+    this.dda = new DdaAndStreakManager(sys.localStorage);
+
+    game.on(Game.EVENT_HIDE, this.onGameHide, this);
+    game.on(Game.EVENT_SHOW, this.onGameShow, this);
 
     this.screenLayer = makeNode('ScreenLayer', this.node, 0, 0, 720, 1280);
     this.fxLayer = makeNode('FxLayer', this.node, 0, 0, 720, 1280);
     this.guideLayer = makeNode('GuideLayer', this.node, 0, 0, 720, 1280);
     this.modalLayer = makeNode('ModalLayer', this.node, 0, 0, 720, 1280);
 
-    const loading = makeLabel(this.modalLayer, '正在进入阳光果园…', 0, 0, {
+    const loading = makeLabel(this.modalLayer, '正在进入阳光果园… 0%', 0, 0, {
       fontSize: 30,
       color: PAL.ink,
       width: 600,
     });
 
-    this.loadAllAssets(() => {
-      if (!this.node.isValid) return;
-      if (loading && loading.node.isValid) loading.node.destroy();
-      if (this.ready) return;
-      this.ready = true;
-      setUISkins(this.frames);
-      this.showHome();
-      this.setupDebugBridge();
-    });
+    this.loadAllAssets(
+      (pct) => {
+        if (loading && loading.node.isValid) {
+          loading.string = `正在进入阳光果园… ${pct}%`;
+        }
+      },
+      () => {
+        if (!this.node.isValid) return;
+        if (loading && loading.node.isValid) loading.node.destroy();
+        if (this.ready) return;
+        this.ready = true;
+        setUISkins(this.frames);
+        this.showHome();
+        if (this.shouldEnableDebugBridge()) {
+          this.setupDebugBridge();
+        }
+      }
+    );
+  }
+
+  onDestroy(): void {
+    game.off(Game.EVENT_HIDE, this.onGameHide, this);
+    game.off(Game.EVENT_SHOW, this.onGameShow, this);
+  }
+
+  private shouldEnableDebugBridge(): boolean {
+    try {
+      if (typeof location === 'undefined') return true;
+      const host = location.hostname || '';
+      if (host === 'localhost' || host === '127.0.0.1' || location.protocol === 'file:') return true;
+      if (typeof URLSearchParams !== 'undefined' && new URLSearchParams(location.search).get('debug') === '1') return true;
+    } catch (_e) {
+      // ignore
+    }
+    return false;
   }
 
   private findSceneCamera(): Camera | null {
@@ -89,7 +120,7 @@ export class GameApp extends Component {
     return scene.getComponentInChildren(Camera) || null;
   }
 
-  private loadAllAssets(done: () => void): void {
+  private loadAllAssets(onProgress: (pct: number) => void, done: () => void): void {
     const uiKeys = [
       'star_gold', 'star_empty', 'lock_gold', 'btn_pause', 'btn_hint', 'btn_sound_on', 'btn_sound_off',
       'btn_home', 'btn_close', 'btn_help', 'btn_gear', 'trophy', 'gift', 'crown', 'gem', 'check_green',
@@ -101,19 +132,27 @@ export class GameApp extends Component {
       'bg_level_autumn', 'bg_home_autumn', 'water_drop', 'slash_ribbon', 'star_lance', 'moon_blade',
       'icon_typhoon', 'icon_hail', 'icon_lightning',
     ];
+    const hazardKeys = [
+      'bubble_float', 'cloud', 'drought', 'firefly_jar', 'frost', 'honey', 'jam',
+      'sleepy_monster', 'stone', 'timer_bomb_fruit', 'vine', 'water', 'wood_crate',
+    ];
     const spriteJobs: [string, string][] = [
       ...FRUIT_KEYS.map((k): [string, string] => [k, `textures/fruits/${k}/spriteFrame`]),
+      ...hazardKeys.map((k): [string, string] => [`hazard_${k}`, `textures/hazards/${k}/spriteFrame`]),
       ...uiKeys.map((k): [string, string] => [k, `ui/${k}/spriteFrame`]),
       ['hand', 'textures/hand_pointer/spriteFrame'],
       ['dot', 'textures/glow_dot/spriteFrame'],
       ['star', 'textures/star_spark/spriteFrame'],
     ];
+    const totalJobs = spriteJobs.length + 1;
     let remainingSprites = spriteJobs.length;
     let audioDone = false;
     let finished = false;
 
     const check = () => {
       if (finished) return;
+      const loaded = (spriteJobs.length - remainingSprites) + (audioDone ? 1 : 0);
+      onProgress(Math.min(100, Math.round((loaded / totalJobs) * 100)));
       if (remainingSprites <= 0 && audioDone) {
         finished = true;
         done();
@@ -192,13 +231,21 @@ export class GameApp extends Component {
   }
 
   startLevel(levelId: number, withGuide: boolean): void {
-    const id = Math.max(1, Math.min(500, levelId));
-    const effGuide = withGuide && id <= 6; // fixed tutorial boards only exist for levels 1-3 & 6
+    const id = Math.max(1, Math.min(MAX_LEVEL, levelId));
+    const effGuide = withGuide && id <= 3; // fixed tutorial boards only exist for levels 1-3
     this.clearScreenChildren();
     this.attemptCounter += 1;
     const level = getLevelConfig(id);
     const seed = effGuide ? level.spawnSeed : level.spawnSeed + this.attemptCounter * 7919;
     this.gameView = new GameView(this, level, effGuide, seed);
+  }
+
+  startShowcaseLevel(entry: ShowcaseLevelEntry): void {
+    this.clearScreenChildren();
+    this.attemptCounter += 1;
+    const level = getShowcaseLevelConfig(entry);
+    const seed = level.spawnSeed + this.attemptCounter * 7919;
+    this.gameView = new GameView(this, level, false, seed);
   }
 
   isModalOpen(): boolean {
@@ -253,7 +300,7 @@ export class GameApp extends Component {
   private setupDebugBridge(): void {
     const self = this;
     (globalThis as unknown as { __gameDebug: unknown }).__gameDebug = {
-      version: '0.1.0',
+      version: '0.8.1',
       getState(): Record<string, unknown> {
         if (!self.ready) return { ready: false, screen: 'loading' };
         if (self.gameView) {
@@ -319,7 +366,6 @@ export class GameApp extends Component {
       simulateLevel(levelId: number, runs = 200): Record<string, unknown> {
         const lv = getLevelConfig(levelId);
         let wins = 0;
-        const rng = new SeededRng(1234 + levelId);
         for (let i = 0; i < runs; i++) {
           const eng = new Match3Engine(lv, lv.spawnSeed + i * 971);
           while (eng.status === 'playing') {
@@ -330,11 +376,11 @@ export class GameApp extends Component {
           if (eng.status === 'won') wins++;
           if (findMatchGroups(eng.grid).length !== 0) return { error: 'leftover matches' };
         }
-        return { levelId, runs, wins, winRate: wins / runs, seedUsed: rng.next() };
+        return { levelId, runs, wins, winRate: wins / runs };
       },
-      levelsCount: 500,
+      levelsCount: MAX_LEVEL,
       startLevelById(id: number): void {
-        self.startLevel(id, id <= 6);
+        self.startLevel(id, id <= 3);
       },
       simulateResume(): void {
         self.onGameShow();

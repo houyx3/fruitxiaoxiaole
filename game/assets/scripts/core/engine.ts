@@ -18,6 +18,13 @@ import {
   SwapOutcome,
 } from './types';
 import { SeededRng } from './rng';
+import {
+  HazardCellState,
+  HazardTurnResult,
+  HazardType as UnifiedHazardType,
+  WindEventConfig,
+  resolveEndOfTurnHazards,
+} from './hazardSystem';
 
 export function posKey(r: number, c: number): string {
   return r + ',' + c;
@@ -104,60 +111,129 @@ export function findRuns(grid: Grid): Pos[][] {
   return runs;
 }
 
+/** Zero-allocation fast check whether the grid currently contains any 3+ horizontal or vertical run. */
+export function hasMatchAtAny(grid: Grid): boolean {
+  const rows = grid.length;
+  const cols = rows > 0 ? grid[0].length : 0;
+  for (let r = 0; r < rows; r++) {
+    const row = grid[r];
+    let c = 0;
+    while (c < cols) {
+      const f = row[c];
+      if (!f) { c++; continue; }
+      let c2 = c + 1;
+      while (c2 < cols && row[c2] === f) c2++;
+      if (c2 - c >= 3) return true;
+      c = c2;
+    }
+  }
+  for (let c = 0; c < cols; c++) {
+    let r = 0;
+    while (r < rows) {
+      const f = grid[r][c];
+      if (!f) { r++; continue; }
+      let r2 = r + 1;
+      while (r2 < rows && grid[r2][c] === f) r2++;
+      if (r2 - r >= 3) return true;
+      r = r2;
+    }
+  }
+  return false;
+}
+
 export function findMatchGroups(grid: Grid): MatchGroup[] {
-  const runs = findRuns(grid);
-  if (runs.length === 0) return [];
-  const matched = new Set<string>();
-  for (const run of runs) for (const p of run) matched.add(posKey(p.r, p.c));
-  const visited = new Set<string>();
+  const rows = grid.length;
+  const cols = rows > 0 ? grid[0].length : 0;
+  if (rows === 0 || cols === 0) return [];
+  const total = rows * cols;
+  let matched: Uint8Array | null = null;
+  // Horizontal runs
+  for (let r = 0; r < rows; r++) {
+    const row = grid[r];
+    const rowOff = r * cols;
+    let c = 0;
+    while (c < cols) {
+      const f = row[c];
+      if (!f) { c++; continue; }
+      let c2 = c + 1;
+      while (c2 < cols && row[c2] === f) c2++;
+      if (c2 - c >= 3) {
+        if (!matched) matched = new Uint8Array(total);
+        for (let cc = c; cc < c2; cc++) matched[rowOff + cc] = 1;
+      }
+      c = c2;
+    }
+  }
+  // Vertical runs
+  for (let c = 0; c < cols; c++) {
+    let r = 0;
+    while (r < rows) {
+      const f = grid[r][c];
+      if (!f) { r++; continue; }
+      let r2 = r + 1;
+      while (r2 < rows && grid[r2][c] === f) r2++;
+      if (r2 - r >= 3) {
+        if (!matched) matched = new Uint8Array(total);
+        for (let rr = r; rr < r2; rr++) matched[rr * cols + c] = 1;
+      }
+      r = r2;
+    }
+  }
+  if (!matched) return [];
+  const visited = new Uint8Array(total);
   const groups: MatchGroup[] = [];
-  for (const key of Array.from(matched).sort()) {
-    if (visited.has(key)) continue;
-    const parts = key.split(',');
-    const sr = Number(parts[0]);
-    const sc = Number(parts[1]);
-    const fruit = grid[sr][sc]!;
-    const queue: Pos[] = [{ r: sr, c: sc }];
-    visited.add(key);
-    const cells: Pos[] = [];
-    while (queue.length > 0) {
-      const cur = queue.pop()!;
-      cells.push(cur);
-      const nbs = [
-        { r: cur.r - 1, c: cur.c },
-        { r: cur.r + 1, c: cur.c },
-        { r: cur.r, c: cur.c - 1 },
-        { r: cur.r, c: cur.c + 1 },
-      ];
-      for (const nb of nbs) {
-        const k = posKey(nb.r, nb.c);
-        if (matched.has(k) && !visited.has(k) && grid[nb.r] && grid[nb.r][nb.c] === fruit) {
-          visited.add(k);
-          queue.push(nb);
+  const stack: number[] = [];
+  for (let sr = 0; sr < rows; sr++) {
+    const sOff = sr * cols;
+    for (let sc = 0; sc < cols; sc++) {
+      const sIdx = sOff + sc;
+      if (!matched[sIdx] || visited[sIdx]) continue;
+      const fruit = grid[sr][sc]!;
+      visited[sIdx] = 1;
+      stack.push(sIdx);
+      const cells: Pos[] = [];
+      let minR = sr, maxR = sr, minC = sc, maxC = sc;
+      while (stack.length > 0) {
+        const idx = stack.pop()!;
+        const cr = (idx / cols) | 0;
+        const cc = idx - cr * cols;
+        cells.push({ r: cr, c: cc });
+        if (cr < minR) minR = cr;
+        if (cr > maxR) maxR = cr;
+        if (cc < minC) minC = cc;
+        if (cc > maxC) maxC = cc;
+        if (cr > 0) {
+          const nIdx = idx - cols;
+          if (matched[nIdx] && !visited[nIdx] && grid[cr - 1][cc] === fruit) { visited[nIdx] = 1; stack.push(nIdx); }
+        }
+        if (cr + 1 < rows) {
+          const nIdx = idx + cols;
+          if (matched[nIdx] && !visited[nIdx] && grid[cr + 1][cc] === fruit) { visited[nIdx] = 1; stack.push(nIdx); }
+        }
+        if (cc > 0) {
+          const nIdx = idx - 1;
+          if (matched[nIdx] && !visited[nIdx] && grid[cr][cc - 1] === fruit) { visited[nIdx] = 1; stack.push(nIdx); }
+        }
+        if (cc + 1 < cols) {
+          const nIdx = idx + 1;
+          if (matched[nIdx] && !visited[nIdx] && grid[cr][cc + 1] === fruit) { visited[nIdx] = 1; stack.push(nIdx); }
         }
       }
+      cells.sort((a, b) => a.r - b.r || a.c - b.c);
+      const width = maxC - minC + 1;
+      const height = maxR - minR + 1;
+      const isHLine = height === 1 && cells.length === width;
+      const isVLine = width === 1 && cells.length === height;
+      groups.push({
+        fruit,
+        cells,
+        size: cells.length,
+        width,
+        height,
+        isLine: isHLine || isVLine,
+        lineDir: isHLine ? 'row' : isVLine ? 'col' : 'shape',
+      });
     }
-    cells.sort((a, b) => a.r - b.r || a.c - b.c);
-    let minR = Infinity, maxR = -1, minC = Infinity, maxC = -1;
-    for (const p of cells) {
-      if (p.r < minR) minR = p.r;
-      if (p.r > maxR) maxR = p.r;
-      if (p.c < minC) minC = p.c;
-      if (p.c > maxC) maxC = p.c;
-    }
-    const width = maxC - minC + 1;
-    const height = maxR - minR + 1;
-    const isHLine = height === 1 && cells.length === width;
-    const isVLine = width === 1 && cells.length === height;
-    groups.push({
-      fruit,
-      cells,
-      size: cells.length,
-      width,
-      height,
-      isLine: isHLine || isVLine,
-      lineDir: isHLine ? 'row' : isVLine ? 'col' : 'shape',
-    });
   }
   return groups;
 }
@@ -378,6 +454,14 @@ export interface SpecialSwapPlan {
  * A single special tile + ordinary fruit ALWAYS requires a 3+ same-color match
  * (handled by findMatchGroups -> special tiles inside matched group trigger their power).
  */
+function allBoardCells(rows: number, cols: number): Pos[] {
+  const list: Pos[] = [];
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) list.push({ r, c });
+  }
+  return list;
+}
+
 export function describeSpecialSwap(grid: Grid, specials: SpecialKind[][], a: Pos, b: Pos): SpecialSwapPlan | null {
   const sa = specials[a.r][a.c];
   const sb = specials[b.r][b.c];
@@ -386,24 +470,79 @@ export function describeSpecialSwap(grid: Grid, specials: SpecialKind[][], a: Po
   const fb = grid[b.r][b.c]!;
   const rows = grid.length;
   const cols = grid[0].length;
+  const la = specialLevelOf(sa);
+  const lb = specialLevelOf(sb);
+  const isMegaPair = la === 3 && lb === 3;
+  const isL3L2 = (la === 3 && lb === 2) || (la === 2 && lb === 3);
+
+  const addBonusRing = (baseCells: Pos[], core: Pos, radius = 1): Pos[] => {
+    const seen = new Set(baseCells.map((p) => posKey(p.r, p.c)));
+    const out = baseCells.slice();
+    for (let r = Math.max(0, core.r - radius); r <= Math.min(rows - 1, core.r + radius); r++) {
+      for (let c = Math.max(0, core.c - radius); c <= Math.min(cols - 1, core.c + radius); c++) {
+        const k = posKey(r, c);
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push({ r, c });
+        }
+      }
+    }
+    return out;
+  };
 
   if (fa === fb) {
-    const cRes = computeComboPower(fa, rows, cols, b, grid);
+    if (isMegaPair) {
+      const ev: PowerEvent = {
+        fruit: fa,
+        level: 3,
+        core: { r: b.r, c: b.c },
+        direction: 'starburst',
+        cells: allBoardCells(rows, cols),
+        groupSize: 18,
+        source: 'combo-same',
+        combo: 'same',
+        megaPair: true,
+        comboTier: 'l3_l3',
+      };
+      return { kind: 'combo-same', powers: [ev], consumed: [a, b] };
+    }
+    const targetLv: 1 | 2 | 3 = la + lb >= 3 ? 3 : 2;
+    const cRes = targetLv === 3
+      ? computeComboPower(fa, rows, cols, b, grid)
+      : computePowerCells(rows, cols, grid, { fruit: fa, cells: [{ r: b.r, c: b.c }], size: 4, width: 4, height: 1, isLine: true, lineDir: 'row' }, 2, b);
+    const cells = isL3L2 ? addBonusRing(cRes.cells, b, 2) : cRes.cells;
     const ev: PowerEvent = {
       fruit: fa,
-      level: 3,
+      level: targetLv,
       core: { r: b.r, c: b.c },
       direction: cRes.direction,
-      cells: cRes.cells,
-      groupSize: 10,
+      cells,
+      groupSize: isL3L2 ? 15 : targetLv === 3 ? 12 : 8,
       source: 'combo-same',
       combo: 'same',
+      ...(isL3L2 ? { comboTier: 'l3_l2' as const } : {}),
     };
     if (cRes.bursts) ev.bursts = cRes.bursts;
     return { kind: 'combo-same', powers: [ev], consumed: [a, b] };
   }
-  const pFromA = makeTriggeredPower(fa, specialLevelOf(sa), { r: b.r, c: b.c }, 'row', rows, cols, grid);
-  const pFromB = makeTriggeredPower(fb, specialLevelOf(sb), { r: a.r, c: a.c }, 'row', rows, cols, grid);
+  const boostA: 1 | 2 | 3 = isL3L2 || isMegaPair ? 3 : (Math.min(3, la + 1) as 1 | 2 | 3);
+  const boostB: 1 | 2 | 3 = isL3L2 || isMegaPair ? 3 : (Math.min(3, lb + 1) as 1 | 2 | 3);
+  const pFromA = makeTriggeredPower(fa, boostA, { r: b.r, c: b.c }, 'row', rows, cols, grid);
+  const pFromB = makeTriggeredPower(fb, boostB, { r: a.r, c: a.c }, 'row', rows, cols, grid);
+  if (isMegaPair) {
+    pFromA.cells = allBoardCells(rows, cols);
+    pFromA.groupSize = 18;
+    pFromA.megaPair = true;
+    pFromB.megaPair = true;
+    pFromA.comboTier = 'l3_l3';
+    pFromB.comboTier = 'l3_l3';
+  } else if (isL3L2) {
+    pFromA.cells = addBonusRing(pFromA.cells, b, 1);
+    pFromA.groupSize = 14;
+    pFromB.groupSize = 14;
+    pFromA.comboTier = 'l3_l2';
+    pFromB.comboTier = 'l3_l2';
+  }
   pFromA.combo = 'mix';
   pFromB.combo = 'mix';
   pFromA.source = 'combo-mix';
@@ -485,6 +624,12 @@ export class Match3Engine {
   stars = 0;
   /** DDA: 连续失败后 >1，补位时提高棋盘上出现最多颜色的权重（见 pickRandomFruit）。 */
   luckyDropFactor = 1;
+  /** 15 种统一障碍/自然灾害系统状态（core/hazardSystem.ts） */
+  unifiedHazards: HazardCellState[] = [];
+  windConfig?: WindEventConfig;
+  clearedHazardTypesThisTurn: Set<UnifiedHazardType> = new Set();
+  consecutiveFails = 0;
+  lastHazardTurnResult: HazardTurnResult | null = null;
   private rng: SeededRng;
 
   constructor(level: LevelConfig, seed?: number, customGrid?: Grid) {
@@ -513,7 +658,7 @@ export class Match3Engine {
     }
     this.water = makeNumMatrix(this.rows, this.cols, 0);
     this.lightningMarks = [];
-    if (findMatchGroups(this.grid).length > 0 || !this.hasValidMove()) {
+    if (hasMatchAtAny(this.grid) || !this.hasValidMove()) {
       this.grid = this.generateFreshGrid();
     }
     if (level.initialSpecials) {
@@ -525,7 +670,17 @@ export class Match3Engine {
       }
     }
     for (const g of level.goals) this.collected[g.fruit] = 0;
+    this.initUnifiedHazards();
     this.seedInitialHazard();
+  }
+
+  private initUnifiedHazards(): void {
+    this.unifiedHazards = this.level.unifiedHazards
+      ? this.level.unifiedHazards.map((h) => ({ ...h }))
+      : [];
+    this.windConfig = this.level.windConfig ? { ...this.level.windConfig } : undefined;
+    this.clearedHazardTypesThisTurn.clear();
+    this.lastHazardTurnResult = null;
   }
 
   resetRandomBoard(seed: number): void {
@@ -536,6 +691,7 @@ export class Match3Engine {
     this.water = makeNumMatrix(this.rows, this.cols, 0);
     this.lightningMarks = [];
     for (const g of this.level.goals) this.collected[g.fruit] = 0;
+    this.initUnifiedHazards();
     this.seedInitialHazard();
   }
 
@@ -631,7 +787,7 @@ export class Match3Engine {
           g[r][c] = f;
         }
       }
-      if (findMatchGroups(g).length === 0 && this.findPlainMoveOn(g)) return g;
+      if (!hasMatchAtAny(g) && this.findPlainMoveOn(g)) return g;
     }
     const pool = this.level.fruits;
     const g: Grid = [];
@@ -661,41 +817,121 @@ export class Match3Engine {
   }
 
   hasValidMove(): boolean {
-    return this.findBestMove() !== null;
+    const grid = this.grid;
+    const sp = this.specials;
+    const obs = this.obstacles;
+    const frz = this.frozen;
+    const rows = this.rows, cols = this.cols;
+    if (hasMatchAtAny(grid)) return this.findBestMove() !== null;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const f1 = grid[r][c];
+        if (!f1 || frz[r][c] || (obs && obs[r][c] !== 'none')) continue;
+        const s1 = sp[r][c];
+        // Right neighbor
+        if (c + 1 < cols) {
+          const f2 = grid[r][c + 1];
+          if (f2 && !frz[r][c + 1] && (!obs || obs[r][c + 1] === 'none')) {
+            if (s1 !== 'none' && sp[r][c + 1] !== 'none') {
+              // Preserve exact RNG stream parity with original findBestMove()-based hasValidMove
+              this.rng.next();
+              return true;
+            }
+            if (f1 !== f2) {
+              grid[r][c] = f2; grid[r][c + 1] = f1;
+              const hit = hasLineThrough(grid, r, c, rows, cols) || hasLineThrough(grid, r, c + 1, rows, cols);
+              grid[r][c] = f1; grid[r][c + 1] = f2;
+              if (hit) {
+                this.rng.next();
+                return true;
+              }
+            }
+          }
+        }
+        // Down neighbor
+        if (r + 1 < rows) {
+          const f2 = grid[r + 1][c];
+          if (f2 && !frz[r + 1][c] && (!obs || obs[r + 1][c] === 'none')) {
+            if (s1 !== 'none' && sp[r + 1][c] !== 'none') {
+              this.rng.next();
+              return true;
+            }
+            if (f1 !== f2) {
+              grid[r][c] = f2; grid[r + 1][c] = f1;
+              const hit = hasLineThrough(grid, r, c, rows, cols) || hasLineThrough(grid, r + 1, c, rows, cols);
+              grid[r][c] = f1; grid[r + 1][c] = f2;
+              if (hit) {
+                this.rng.next();
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+    return false;
   }
 
-  findBestMove(preferFruit?: FruitType): MoveCandidate | null {
+  findBestMove(preferFruit?: FruitType, prioritizeHighValue = false): MoveCandidate | null {
     const moves = this.listMovesOn(this.grid, preferFruit);
     if (moves.length === 0) return null;
     moves.sort((x, y) => y.score - x.score);
+    if (prioritizeHighValue) {
+      // 低步数残局优先提示含有 Lv3(mega) 特效或最高分的翻盘步，避免随机偏离最佳解
+      const megaMove = moves.find((m) =>
+        (this.specials[m.a.r]?.[m.a.c] === 'mega') || (this.specials[m.b.r]?.[m.b.c] === 'mega')
+      );
+      return megaMove || moves[0];
+    }
     const top = moves.filter((m) => m.score >= moves[0].score * 0.85);
     return top[this.rng.int(top.length)] || moves[0];
   }
 
+  private buildGoalCounts(): Record<string, number> {
+    const goalCounts: Record<string, number> = Object.create(null);
+    for (const g of this.level.goals) {
+      goalCounts[g.fruit] = Math.max(0, g.count - (this.collected[g.fruit] || 0));
+    }
+    return goalCounts;
+  }
+
   listMovesOn(grid: Grid, preferFruit?: FruitType): MoveCandidate[] {
     const useSpecials = grid === this.grid;
-    const sp: SpecialKind[][] = useSpecials ? this.specials : makeSpecialMatrix(this.rows, this.cols, 'none');
+    const sp: SpecialKind[][] | null = useSpecials ? this.specials : null;
+    const obs = this.obstacles;
+    const frz = this.frozen;
     const out: MoveCandidate[] = [];
     const rows = this.rows, cols = this.cols;
     // Fast pre-check path: when grid has no pre-existing matches, a swap can only create runs passing
     // through one of the two swapped cells. Eliminates full-board scans for ~80% of non-matching swaps.
-    const needsFullScan = findMatchGroups(grid).length > 0;
+    const needsFullScan = hasMatchAtAny(grid);
+    const goalCounts = this.buildGoalCounts();
+    const stampArr = new Int32Array(rows * cols);
+    let stamp = 0;
+
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
+        const f1 = grid[r][c];
+        if (!f1) continue;
+        if (obs && obs[r][c] !== 'none') continue;
+        if (useSpecials && frz[r][c]) continue;
+        const s1 = sp ? sp[r][c] : 'none';
         for (let dir = 0; dir < 2; dir++) {
           const r2 = dir === 0 ? r : r + 1;
           const c2 = dir === 0 ? c + 1 : c;
           if (r2 >= rows || c2 >= cols) continue;
-          const f1 = grid[r][c], f2 = grid[r2][c2];
-          if (!f1 || !f2) continue;
-          if (this.obstacles && (this.obstacles[r][c] !== 'none' || this.obstacles[r2][c2] !== 'none')) continue;
-          if (useSpecials && (this.frozen[r][c] || this.frozen[r2][c2])) continue;
+          const f2 = grid[r2][c2];
+          if (!f2) continue;
+          if (obs && obs[r2][c2] !== 'none') continue;
+          if (useSpecials && frz[r2][c2]) continue;
 
-          const a = { r, c }, b = { r: r2, c: c2 };
-          const plan = describeSpecialSwap(grid, sp, a, b);
-          if (plan) {
-            out.push(this.scoreSpecialPlanOnGrid(grid, plan, a, b, preferFruit));
-            continue;
+          if (sp && s1 !== 'none' && sp[r2][c2] !== 'none') {
+            const a = { r, c }, b = { r: r2, c: c2 };
+            const plan = describeSpecialSwap(grid, sp, a, b);
+            if (plan) {
+              out.push(this.scoreSpecialPlanOnGrid(grid, plan, a, b, preferFruit, goalCounts, stampArr, ++stamp));
+              continue;
+            }
           }
 
           if (!needsFullScan) {
@@ -709,13 +945,15 @@ export class Match3Engine {
             const groups = findMatchGroups(grid);
             grid[r][c] = f1; grid[r2][c2] = f2;
             if (groups.length === 0) continue;
-            out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit));
+            const a = { r, c }, b = { r: r2, c: c2 };
+            out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit, goalCounts, stampArr, ++stamp));
           } else {
+            const a = { r, c }, b = { r: r2, c: c2 };
             swapInPlace(grid, a, b);
             const groups = findMatchGroups(grid);
             swapInPlace(grid, a, b);
             if (groups.length === 0) continue;
-            out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit));
+            out.push(this.scoreGroupsCandidate(grid, sp, groups, a, b, preferFruit, goalCounts, stampArr, ++stamp));
           }
         }
       }
@@ -723,58 +961,88 @@ export class Match3Engine {
     return out;
   }
 
-  private scoreSpecialPlanOnGrid(grid: Grid, plan: SpecialSwapPlan, a: Pos, b: Pos, preferFruit?: FruitType): MoveCandidate {
-    const goalCounts = new Map<string, number>();
-    for (const g of this.level.goals) goalCounts.set(g.fruit, Math.max(0, g.count - (this.collected[g.fruit] || 0)));
+  private scoreSpecialPlanOnGrid(
+    grid: Grid,
+    plan: SpecialSwapPlan,
+    a: Pos,
+    b: Pos,
+    preferFruit?: FruitType,
+    goalCounts?: Record<string, number>,
+    stampArr?: Int32Array,
+    stamp?: number
+  ): MoveCandidate {
+    const gc = goalCounts || this.buildGoalCounts();
+    const arr = stampArr || new Int32Array(this.rows * this.cols);
+    const st = stamp !== undefined ? stamp : 1;
     let score = plan.kind === 'combo-same' ? 1650 : 900;
-    const counted = new Set<string>();
+    const cols = this.cols;
     for (const pwr of plan.powers) {
       for (const p of pwr.cells) {
-        const k = posKey(p.r, p.c);
-        if (counted.has(k)) continue;
-        counted.add(k);
+        const idx = p.r * cols + p.c;
+        if (arr[idx] === st) continue;
+        arr[idx] = st;
         const f = grid[p.r] ? grid[p.r][p.c] : null;
-        if (f) score += (goalCounts.get(f) || 0) > 0 ? 26 : 4;
+        if (f) score += (gc[f] || 0) > 0 ? 26 : 4;
       }
       if (preferFruit && pwr.fruit === preferFruit) score += 500;
     }
     return { a: { r: a.r, c: a.c }, b: { r: b.r, c: b.c }, score, maxGroup: 12 };
   }
 
-  private scoreGroupsCandidate(grid: Grid, sp: SpecialKind[][], groups: MatchGroup[], a: Pos, b: Pos, preferFruit?: FruitType): MoveCandidate {
+  private scoreGroupsCandidate(
+    grid: Grid,
+    sp: SpecialKind[][] | null,
+    groups: MatchGroup[],
+    a: Pos,
+    b: Pos,
+    preferFruit?: FruitType,
+    goalCounts?: Record<string, number>,
+    stampArr?: Int32Array,
+    stamp?: number
+  ): MoveCandidate {
     swapInPlace(grid, a, b);
+    const gc = goalCounts || this.buildGoalCounts();
+    const arr = stampArr || new Int32Array(this.rows * this.cols);
+    const st = stamp !== undefined ? stamp : 1;
     let score = 0;
     let maxGroup = 0;
-    const goalCounts = new Map<string, number>();
-    for (const g of this.level.goals) goalCounts.set(g.fruit, Math.max(0, g.count - (this.collected[g.fruit] || 0)));
-    const estCleared = new Set<string>();
+    const cols = this.cols;
+    const clearedIdxs: number[] = [];
 
     for (const g of groups) {
       maxGroup = Math.max(maxGroup, g.size);
-      const hasOldSpecial = g.cells.some((p) => sp[p.r][p.c] !== 'none');
+      const hasOldSpecial = sp ? g.cells.some((p) => sp[p.r][p.c] !== 'none') : false;
       if (!hasOldSpecial && g.size >= 4) {
         const val = g.isLine && g.size >= 5 ? 380 : g.isLine ? 130 : 200; // reward specials without hoarding over goals
         score += val;
       }
-      for (const p of g.cells) estCleared.add(posKey(p.r, p.c));
+      for (const p of g.cells) {
+        const idx = p.r * cols + p.c;
+        if (arr[idx] !== st) { arr[idx] = st; clearedIdxs.push(idx); }
+      }
 
       // Old specials inside this match will fire!
-      if (hasOldSpecial) {
+      if (hasOldSpecial && sp) {
         score += 420; // strongly prioritize firing stored fruit powers via 3+ match
         for (const p of g.cells) {
           const kind = sp[p.r][p.c];
           if (kind !== 'none') {
             const ev = makeMatchSpecialPower(g.fruit, specialLevelOf(kind), p, g, this.rows, this.cols, grid, 0);
-            for (const pc of ev.cells) estCleared.add(posKey(pc.r, pc.c));
+            for (const pc of ev.cells) {
+              const idx = pc.r * cols + pc.c;
+              if (arr[idx] !== st) { arr[idx] = st; clearedIdxs.push(idx); }
+            }
           }
         }
       }
     }
 
-    for (const k of estCleared) {
-      const [pr, pc] = k.split(',').map(Number);
+    for (let i = 0; i < clearedIdxs.length; i++) {
+      const idx = clearedIdxs[i];
+      const pr = (idx / cols) | 0;
+      const pc = idx - pr * cols;
       const f = grid[pr][pc];
-      if (f) score += (goalCounts.get(f) || 0) > 0 ? 30 : 4;
+      if (f) score += (gc[f] || 0) > 0 ? 30 : 4;
     }
     if (preferFruit) {
       for (const g of groups) if (g.fruit === preferFruit) score += 250;
@@ -785,17 +1053,28 @@ export class Match3Engine {
   }
 
   private findPlainMoveOn(grid: Grid): boolean {
-    for (let r = 0; r < this.rows; r++) {
-      for (let c = 0; c < this.cols; c++) {
-        for (const [dr, dc] of [[0, 1], [1, 0]]) {
-          const r2 = r + dr, c2 = c + dc;
-          if (!inBounds(this.rows, this.cols, r2, c2)) continue;
-          const a = { r, c }, b = { r: r2, c: c2 };
-          if (grid[r][c] === grid[r2][c2]) continue;
-          swapInPlace(grid, a, b);
-          const has = findMatchGroups(grid).length > 0;
-          swapInPlace(grid, a, b);
-          if (has) return true;
+    const rows = this.rows, cols = this.cols;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const f1 = grid[r][c];
+        if (!f1) continue;
+        if (c + 1 < cols) {
+          const f2 = grid[r][c + 1];
+          if (f2 && f1 !== f2) {
+            grid[r][c] = f2; grid[r][c + 1] = f1;
+            const hit = hasLineThrough(grid, r, c, rows, cols) || hasLineThrough(grid, r, c + 1, rows, cols);
+            grid[r][c] = f1; grid[r][c + 1] = f2;
+            if (hit) return true;
+          }
+        }
+        if (r + 1 < rows) {
+          const f2 = grid[r + 1][c];
+          if (f2 && f1 !== f2) {
+            grid[r][c] = f2; grid[r + 1][c] = f1;
+            const hit = hasLineThrough(grid, r, c, rows, cols) || hasLineThrough(grid, r + 1, c, rows, cols);
+            grid[r][c] = f1; grid[r + 1][c] = f2;
+            if (hit) return true;
+          }
         }
       }
     }
@@ -865,11 +1144,22 @@ export class Match3Engine {
       const spawnKeys = new Set<string>();
 
       for (const g of groups) {
-        const hasOldSpecial = g.cells.some((p) => this.specials[p.r][p.c] !== 'none');
+        let maxOldLv = 0;
+        for (const p of g.cells) {
+          const spHere = this.specials[p.r][p.c];
+          if (spHere !== 'none') {
+            const lv = specialLevelOf(spHere);
+            if (lv > maxOldLv) maxOldLv = lv;
+          }
+        }
 
-        // Only pure ordinary 4+ groups create a NEW special tile (and only if not forced out by combo consumption).
-        if (!hasOldSpecial && g.size >= 4) {
-          const kind: SpecialKind = g.isLine && g.size >= 5 ? 'mega' : g.isLine ? 'power' : 'ultra';
+        // 4+ match groups ALWAYS spawn/upgrade a special tile (even when reusing an existing special in the match!).
+        if (g.size >= 4) {
+          const kind: SpecialKind = (g.isLine && g.size >= 5) || maxOldLv >= 2
+            ? 'mega'
+            : maxOldLv === 1 || !g.isLine
+              ? 'ultra'
+              : 'power';
           let corePos = chooseCore(g, isFirst ? swapA : undefined, isFirst ? swapB : undefined);
           if (consumedKeys.has(posKey(corePos.r, corePos.c)) || spawnKeys.has(posKey(corePos.r, corePos.c))) {
             const alt = g.cells.find((p) => !consumedKeys.has(posKey(p.r, p.c)) && !spawnKeys.has(posKey(p.r, p.c)));
@@ -937,8 +1227,17 @@ export class Match3Engine {
       }
       let raw = scoredCells * 30;
       for (const p of powers) {
-        if (p.combo === 'same') raw += 520;
-        else raw += p.level === 3 ? 360 : p.level === 2 ? 220 : 120;
+        if (p.comboTier === 'l3_l3' || p.megaPair) {
+          raw += p.combo === 'mix' ? 480 : 950;
+        } else if (p.comboTier === 'l3_l2') {
+          raw += p.combo === 'mix' ? 340 : 680;
+        } else if (p.combo === 'same') {
+          raw += p.level >= 3 ? 520 : 340;
+        } else if (p.combo === 'mix') {
+          raw += (p.level === 3 ? 360 : p.level === 2 ? 220 : 120) + 160;
+        } else {
+          raw += p.level === 3 ? 380 : p.level === 2 ? 220 : 120;
+        }
         if (p.fruit === 'cherry') raw += p.level * 90; // double-burst bonus
       }
       if (spawnList.some((s) => s.kind === 'power')) raw += 90;
@@ -948,24 +1247,35 @@ export class Match3Engine {
       const scoreGained = Math.round(raw * multiplier);
 
       const clearedObstaclesList: { r: number; c: number; type: import('./types').ObstacleType }[] = [];
-      const neighborCleared = new Set<string>();
+      const rows = this.rows, cols = this.cols;
+      const clearedMask = new Uint8Array(rows * cols);
+      let hasRock = false;
+      for (let r = 0; r < rows; r++) {
+        const obsRow = this.obstacles[r];
+        for (let c = 0; c < cols; c++) {
+          if (obsRow[c] === 'rock') { hasRock = true; break; }
+        }
+        if (hasRock) break;
+      }
       for (const item of cleared) {
-        neighborCleared.add(posKey(item.r, item.c));
+        clearedMask[item.r * cols + item.c] = 1;
         if (this.obstacles[item.r][item.c] === 'vine') {
           clearedObstaclesList.push({ r: item.r, c: item.c, type: 'vine' });
           this.obstacles[item.r][item.c] = 'none';
           this.collected['vine'] = (this.collected['vine'] || 0) + 1;
         }
       }
-      for (let r = 0; r < this.rows; r++) {
-        for (let c = 0; c < this.cols; c++) {
-          if (this.obstacles[r][c] === 'rock') {
-            const hitByPower = cleared.some((it) => it.byPower && Math.abs(it.r - r) + Math.abs(it.c - c) <= 1);
-            const hitByAdjacentMatch = [
-              { r: r - 1, c }, { r: r + 1, c }, { r, c: c - 1 }, { r, c: c + 1 }
-            ].some((nb) => neighborCleared.has(posKey(nb.r, nb.c)));
-
-            if (hitByPower || hitByAdjacentMatch) {
+      if (hasRock) {
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            if (this.obstacles[r][c] !== 'rock') continue;
+            const hit =
+              clearedMask[r * cols + c] === 1 ||
+              (r > 0 && clearedMask[(r - 1) * cols + c] === 1) ||
+              (r + 1 < rows && clearedMask[(r + 1) * cols + c] === 1) ||
+              (c > 0 && clearedMask[r * cols + (c - 1)] === 1) ||
+              (c + 1 < cols && clearedMask[r * cols + (c + 1)] === 1);
+            if (hit) {
               clearedObstaclesList.push({ r, c, type: 'rock' });
               this.obstacles[r][c] = 'none';
               this.collected['rock'] = (this.collected['rock'] || 0) + 1;
@@ -1082,8 +1392,32 @@ export class Match3Engine {
     const hazardEvents: HazardEvent[] = [];
 
     if (valid) {
-      if (this.status === 'playing' && applyHazard && !this.goalsMet() && this.movesLeft > 0 && this.level.hazard && this.level.hazard !== 'none') {
-        hazardEvents.push(...this.advanceNaturalHazard(loop));
+      if (this.status === 'playing' && applyHazard && !this.goalsMet() && this.movesLeft > 0) {
+        if (this.level.hazard && this.level.hazard !== 'none') {
+          hazardEvents.push(...this.advanceNaturalHazard(loop));
+        }
+        if (this.unifiedHazards.length > 0 || this.windConfig) {
+          this.lastHazardTurnResult = resolveEndOfTurnHazards({
+            rows: this.rows,
+            cols: this.cols,
+            isSpreadCandidate: (r, c) =>
+              !!this.grid[r]?.[c] &&
+              this.obstacles[r]?.[c] === 'none' &&
+              !this.unifiedHazards.some((h) => h.hp > 0 && h.r === r && h.c === c && (h.type === 'stone' || h.type === 'honey' || h.type === 'wood_crate')),
+            hazards: this.unifiedHazards,
+            clearedHazardTypes: this.clearedHazardTypesThisTurn,
+            maxCounts: {},
+            consecutiveFails: this.consecutiveFails,
+            wind: this.windConfig,
+            turnNumber: this.movesUsed,
+            rng: () => this.rng.next(),
+          });
+          this.clearedHazardTypesThisTurn.clear();
+          if (this.lastHazardTurnResult.expiredBombs.length > 0) {
+            this.status = 'lost';
+            this.stars = 0;
+          }
+        }
       }
       this.updateStatusAfterHazard();
       if (this.status === 'playing' && !this.hasValidMove()) {
@@ -1276,6 +1610,53 @@ export class Match3Engine {
     return this.finishTurnAndBuildOutcome(true, a, b, loop, true);
   }
 
+  /** 设置指定格子为特效水果（供点化道具与胜利结算使用） */
+  setSpecialAt(r: number, c: number, kind: SpecialKind): boolean {
+    if (!inBounds(this.rows, this.cols, r, c) || !this.grid[r][c]) return false;
+    this.specials[r][c] = kind;
+    return true;
+  }
+
+  /** 胜利结算阶段专用：在 status === 'won' 时引爆单个特效并结算连锁掉落，不扣步、不改写胜利状态 */
+  detonateSpecialForBonus(r: number, c: number): SwapOutcome {
+    if (!inBounds(this.rows, this.cols, r, c) || !this.grid[r][c]) {
+      return {
+        valid: false,
+        hazardEvents: [],
+        a: { r, c },
+        b: { r, c },
+        steps: [],
+        scoreGained: 0,
+        collectedDelta: {},
+        powers: [],
+        spawnedSpecials: [],
+        reshuffled: false,
+        status: this.status,
+        stars: this.stars,
+        remainingBonus: this.remainingBonus,
+        movesLeft: this.movesLeft,
+      };
+    }
+    const loop = this.runCascadeLoop(null, [{ r, c }], 'hammer');
+    this.score = this.baseScore;
+    return {
+      valid: true,
+      hazardEvents: [],
+      a: { r, c },
+      b: { r, c },
+      steps: loop.steps,
+      scoreGained: loop.totalScore,
+      collectedDelta: loop.totalCollectedDelta,
+      powers: loop.allPowers,
+      spawnedSpecials: loop.allSpawned,
+      reshuffled: false,
+      status: this.status,
+      stars: this.stars,
+      remainingBonus: this.remainingBonus,
+      movesLeft: this.movesLeft,
+    };
+  }
+
   /** Booster hammer: smash a cell (triggering special if special tile) WITHOUT costing moves. */
   hammerAt(r: number, c: number): SwapOutcome {
     if (this.status !== 'playing' || !inBounds(this.rows, this.cols, r, c) || !this.grid[r][c]) {
@@ -1310,7 +1691,7 @@ export class Match3Engine {
         this.specials[r][c] = it.special;
         this.frozen[r][c] = it.frozen;
       }
-      if (findMatchGroups(this.grid).length === 0 && this.hasValidMove()) return;
+      if (!hasMatchAtAny(this.grid) && this.hasValidMove()) return;
     }
   }
 }
